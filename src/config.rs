@@ -88,8 +88,15 @@ impl ResolvAddr {
 }
 
 /// This newtype implements `ParseArg` for `Network`.
-#[derive(Deserialize)]
 pub struct BitcoinNetwork(Network);
+
+// the config file goes through the same names as the command line, so `network = "main"` works there too
+impl<'de> serde::Deserialize<'de> for BitcoinNetwork {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+        BitcoinNetwork::from_str(&name).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Default for BitcoinNetwork {
     fn default() -> Self {
