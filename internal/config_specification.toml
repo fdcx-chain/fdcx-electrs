@@ -1,0 +1,138 @@
+[general]
+env_prefix = "ELECTRS"
+conf_file_param = "conf"
+conf_dir_param = "conf_dir"
+skip_default_conf_files_switch = "skip_default_conf_files"
+doc = """
+Electrum server for FDCX (FearDC), forked from electrs.
+
+It indexes the FDCX blockchain read from fdcxd, and answers light wallets and the block explorer: balances, transaction history and unspent outputs of any address, without a full node on the wallet side."""
+
+[[switch]]
+name = "verbose"
+abbr = "v"
+doc = "Increase logging verbosity"
+count = true
+
+[[switch]]
+name = "timestamp"
+doc = "Prepend log lines with a timestamp"
+
+[[switch]]
+name = "auto_reindex"
+doc = "Automatically reindex the database if it's inconsistent or in old format"
+default = true
+
+[[param]]
+name = "db_dir"
+type = "std::path::PathBuf"
+doc = "Directory to store index database (default: ./db/)"
+default = "\"./db\".into()"
+
+[[param]]
+name = "db_log_dir"
+type = "std::path::PathBuf"
+doc = "Directory to store index database internal log (default: same as specified by `db_dir`)"
+
+[[param]]
+name = "db_parallelism"
+type = "u8"
+doc = "Max threads to use for DB background operations (flushes and compactions)"
+default = "1"
+
+[[param]]
+name = "daemon_dir"
+type = "std::path::PathBuf"
+doc = "Data directory of fdcxd (default: ~/.fdcx/)"
+default = "crate::config::default_daemon_dir()"
+
+[[param]]
+name = "auth"
+type = "String"
+doc = "JSONRPC authentication ('USER:PASSWORD', default: use cookie file)"
+# Force the user to use config file in order to avoid password leaks
+argument = false
+env_var = false
+
+[[param]]
+name = "cookie_file"
+type = "std::path::PathBuf"
+doc = "JSONRPC authentication cookie file (default: ~/.fdcx/.cookie, testnet: ~/.fdcx/testnet3/.cookie)"
+# This is safe to configure on command line.
+
+[[param]]
+name = "network"
+type = "crate::config::BitcoinNetwork"
+convert_into = "crate::bitcoin::Network"
+doc = "Select FDCX network ('main', 'testnet', 'testnet4', 'regtest' or 'signet')"
+default = "Default::default()"
+
+[[param]]
+name = "electrum_rpc_addr"
+type = "crate::config::ResolvAddr"
+doc = "Electrum server JSONRPC 'addr:port' to listen on (default: '127.0.0.1:3332' for mainnet, '127.0.0.1:13332' for testnet, '127.0.0.1:13446' for regtest and '127.0.0.1:60601' for signet)"
+
+[[param]]
+name = "daemon_rpc_addr"
+type = "crate::config::ResolvAddr"
+doc = "fdcxd JSONRPC 'addr:port' to connect (default: 127.0.0.1:3328 for mainnet, 127.0.0.1:13328 for testnet, 127.0.0.1:13445 for regtest and 127.0.0.1:38332 for signet)"
+
+[[param]]
+name = "monitoring_addr"
+type = "crate::config::ResolvAddr"
+doc = "Prometheus monitoring 'addr:port' to listen on (default: 127.0.0.1:4224 for mainnet, 127.0.0.1:14224 for testnet, 127.0.0.1:24224 for regtest and 127.0.0.1:34224 for signet)"
+
+[[param]]
+name = "wait_duration_secs"
+type = "u64"
+doc = "Duration to wait between fdcxd polling"
+default = "10"
+
+[[param]]
+name = "jsonrpc_timeout_secs"
+type = "u64"
+doc = "Duration to wait until fdcxd JSON-RPC timeouts (must be greater than wait_duration_secs)."
+default = "15"
+
+[[switch]]
+name = "ignore_mempool"
+doc = "Don't sync mempool - queries will show only confirmed transactions."
+
+[[switch]]
+name = "disable_electrum_rpc"
+doc = "Disable Electrum RPC server - only sync and index blocks."
+
+[[switch]]
+name = "sync_once"
+doc = "Exit after the initial sync is over (don't start Electrum server)."
+
+[[switch]]
+name = "skip_block_download_wait"
+doc = "Don't wait for block download to finish before starting sync."
+
+[[switch]]
+name = "version"
+doc = "Print out the program version."
+
+[[param]]
+name = "index_lookup_limit"
+type = "usize"
+doc = "Number of transactions to lookup before returning an error, to prevent 'too popular' addresses from causing the RPC server to get stuck (0 - disable the limit)"
+default = "0"
+
+[[param]]
+name = "reindex_last_blocks"
+type = "usize"
+doc = "Number of last blocks to reindex (used for testing)"
+default = "0"
+
+[[param]]
+name = "server_banner"
+type = "String"
+doc = "The banner to be shown in the Electrum console"
+default = "concat!(\"Welcome to the FDCX Electrum server (electrs \", env!(\"CARGO_PKG_VERSION\"), \")!\").to_owned()"
+
+[[param]]
+name = "log_filters"
+type = "String"
+doc = "Logging filters, overriding `RUST_LOG` environment variable (see https://docs.rs/env_logger/ for details)"
