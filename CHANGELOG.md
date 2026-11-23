@@ -15,9 +15,12 @@ Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 - Default `fdcxd` RPC ports: 3328 mainnet, 13328 testnet, 13445 regtest.
 - Default Electrum ports: 3332 mainnet, 13332 testnet, 13446 regtest.
 - Default data directory `~/.fdcx`.
-- Help texts, messages and the server banner name FDCX and `fdcxd`.
+- Help texts, messages and the server banner name FDCX and `fdcxd`; `--network` lists main, testnet and regtest.
 - Built without the Prometheus metrics server by default (`--features metrics` adds it).
+- README, configuration docs and example config for FDCX; security reports and contributions go to FDCX,
+  package metadata points to `fdcx-chain/fdcx-electrs`, our copyright line next to Roman Zeyde's.
 
 ### Removed
 
 - Dockerfiles, CI test scripts and the `contrib/` helper scripts.
+- Upstream logo and the upstream install, usage, upgrading, binaries and cookie docs (Bitcoin and Electrum wallet setups).

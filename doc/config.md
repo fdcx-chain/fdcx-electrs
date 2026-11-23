@@ -1,184 +1,86 @@
-## Manual configuration
+## Configuration
 
-This applies only if you do **not** use some other automated systems such as Debian packages.
-If you use automated systems, refer to their documentation first!
+### fdcxd
 
-### Bitcoind configuration
+The REST interface must be **enabled** (`rest=1`): blocks and transactions are read over it.
 
-REST API must be **enabled** for block indexing and transaction lookup.
+Pruning must be **disabled** (`prune=0`, the default). `txindex` is allowed but not needed.
 
-Pruning must be **disabled** for `electrs` to work.
+The recommended login is the cookie file of `fdcxd`. It works without any setting when both run
+under the same user with the default folders; otherwise point `cookie_file` at it (the user of
+electrs needs read access) or use `auth` (below).
 
-`txindex` is allowed but unnecessary for `electrs`.
-However, you might still need it if you run other services (e.g.`eclair`).
+electrs waits for `fdcxd` to finish syncing; it answers only after that and after its own index
+has caught up.
 
-The highly recommended way of authenticating `electrs` is using cookie file.
-It's the most [secure](https://github.com/Kixunil/security_writings/blob/master/cookie_files.md) and robust method.
-Set `rpccookiefile` option of `bitcoind` to a file within an existing directory which it can access.
-You can skip it if you're running both daemons under the same user and with the default directories.
-
-`electrs` will wait for `bitcoind` to sync, however, you will be unable to use it until the syncing is done.
-
-Example command for running `bitcoind` (assuming same user, default dirs):
+Example (same user, default folders):
 
 ```bash
-$ bitcoind -server=1 -rest=1 -txindex=0 -prune=0
+$ fdcxd -server=1 -rest=1 -prune=0
 ```
-### Electrs configuration
 
-**Note:** this documentation may occasionally become stale. We recommend running `electrs --help` to get an up-to-date list of options.
+### electrs
 
-Electrs can be configured using command line, environment variables and configuration files (or their combination).
-It is highly recommended to use configuration files for any non-trivial setups since it's easier to manage.
-If you're setting password manually instead of cookie files, configuration file is the only way to set it due to security reasons.
+**Note:** `electrs --help` always has the current list of options.
 
-**Important:** you must configure `db_dir` to be either an empty directory or previously used by `electrs`!
-The contents of this directory is considered **internal to `electrs`** and any tampering that is **not** explicitly allowed by documentation
-can lead to serious problems! Currently the *only* permitted operation is *deleting whole `mainnet` subdirectory when upgrading to version 0.9.0* - see the upgrading section.
+electrs is configured by command line, environment variables and configuration files, or a mix of
+them. A configuration file is easier to manage for anything but a quick test, and it is the only
+place for a password (`auth`).
+
+**Important:** `db_dir` must be an empty directory or one used by electrs before. Its content is
+**internal to electrs**; changing anything in it by hand can break the index.
 
 #### Configuration files and priorities
 
-The Toml-formatted config files ([an example here](config_example.toml)) are (from lowest priority to highest): `/etc/electrs/config.toml`, `~/.electrs/config.toml`, `./electrs.toml`.
-They are loaded if they *exist* and ignored if not however, to aid debugging, any other error when opening them such as permission error will make electrs exit with error.
+The TOML files ([an example here](config_example.toml)) are read from lowest to highest priority:
+`/etc/electrs/config.toml`, `~/.electrs/config.toml`, `./electrs.toml`. A missing file is skipped;
+any other error, such as no permission to read it, stops electrs with an error.
 
-The options in highest-priority config files override options set in lowest-priority config files.
-If loading these files is undesirable (common in case of protected systemd services), use the `--skip-default-conf-files` argument to prevent it.
+Options of a higher-priority file override those of a lower one. `--skip-default-conf-files` skips
+all three (useful for protected systemd services).
 
-**Environment variables** override options in config files and finally **arguments** override everything else.
+**Environment variables** override the files, and **arguments** override everything else.
 
-There are two special arguments `--conf` which reads the specified file and `--conf-dir`, which read all the files in the specified directory.
+The special arguments `--conf` (one file) and `--conf-dir` (all files of a folder) override
+**everything** set before them, **including arguments** given before them. Put them at the start of
+the command line to avoid surprises.
 
-The options in those files override **everything** that was set previously, **including arguments** that were passed before these two special arguments.
+**Naming**
 
-In general, later arguments override previous ones.
-It is a good practice to use these special arguments at the beginning of the command line in order to avoid confusion.
-
-**Naming convention**
-
-For each command line argument an **environment variable** of the same name with `ELECTRS_` prefix, upper case letters and underscores instead of hyphens exists
-(e.g. you can use `ELECTRS_ELECTRUM_RPC_ADDR` instead of `--electrum-rpc-addr`).
-
-Similarly, for each such argument an option in config file exists with underscores instead of hyphens (e.g. `electrum_rpc_addr`).
-
-You need to use `true` value in case of flags (e.g. `timestamp = true`).
+Each argument has an **environment variable** of the same name with the `ELECTRS_` prefix, upper
+case and underscores instead of hyphens (`ELECTRS_ELECTRUM_RPC_ADDR` for `--electrum-rpc-addr`),
+and a config file option with underscores instead of hyphens (`electrum_rpc_addr`). Flags take
+`true` in a file (`timestamp = true`).
 
 **Authentication**
 
-In addition, config files support `auth` option to specify username and password.
-This is not available using command line or environment variables for security reasons (other applications could read it otherwise).
-**Important note**: `auth` is different from `cookie_file`, which points to a file containing the cookie instead of being the cookie itself!
+Config files also take `auth = "USER:PASSWORD"` for a user of `fdcxd` (`-rpcauth` or
+`-rpcuser`/`-rpcpassword` there). It is not available on the command line or in environment
+variables, where other programs could read it. `auth` is the login itself, `cookie_file` is the
+path of a file that holds it.
 
-If you are using `-rpcuser=USER` and `-rpcpassword=PASSWORD` of `bitcoind` for authentication, please use `auth="USER:PASSWORD"` option in one of the [config files](config.md#configuration-files-and-priorities).
-Otherwise, [`~/.bitcoin/.cookie`](https://github.com/bitcoin/bitcoin/blob/0212187fc624ea4a02fc99bc57ebd413499a9ee1/contrib/debian/examples/bitcoin.conf#L70-L72) will be used as the default cookie file,
-allowing this server to use bitcoind JSONRPC interface.
+Without `auth`, electrs reads the cookie file of `fdcxd`: `~/.fdcx/.cookie`, on testnet
+`~/.fdcx/testnet3/.cookie`, on regtest `~/.fdcx/regtest/.cookie` (`daemon_dir` changes `~/.fdcx`).
 
-Note: there was a `cookie` option in the version 0.8.7 and below, it's now deprecated - do **not** use, it will be removed.
-Please read upgrade notes if you're upgrading to a newer version.
+### Listening address
 
-## Connecting an Electrum client ##
+electrs listens on `127.0.0.1` by default (port 3332 mainnet, 13332 testnet, 13446 regtest), so
+only programs on the same machine reach it, such as the explorer. Keep it that way: it is not made
+for public use. Programs on other machines reach it through a tunnel or through a service in front
+of it that adds its own limits.
 
-To connect to your Electrs server, you will need to point Electrum to your server using the `ip_address:port` syntax. You will notice that most default servers in Electrum use the `50002` port (which is for SSL connections), while Electrs serves port `50001` and does not provide SSL out of the box.
+### Sample systemd unit
 
-You would need to either use a webserver to provide SSL (see _SSL connection_ below), or connect without SSL. To tell Electrum to connect to your server without SSL, you need to add `:t` after the port (ie: `localhost:50001:t`). Please note that this is not secure and therefore recommended only for local connections.
-
-Electrs will listen by default on `127.0.0.1:50001`, which means it will only serve clients in the local machine. This is configured via the `electrum_rpc_addr` setting and if you wish to connect from another machine, you need to change it to `0.0.0.0:50001`. This is less secure though, and the recommended way to access Electrs remotely is to keep listening on `127.0.0.1` and tunnel to your server.
-
-## Extra configuration suggestions
-
-### SSL connection
-
-In order to use a secure connection, you can also use [NGINX as an SSL endpoint](https://docs.nginx.com/nginx/admin-guide/security-controls/terminating-ssl-tcp/#)
-by placing the following block in `nginx.conf`.
-Notice that while electrs doesn't use HTTP the configuration below uses raw TCP stream which works.
-
-```nginx
-stream {
-        upstream electrs {
-                server 127.0.0.1:50001;
-        }
-
-        server {
-                listen 50002 ssl;
-                proxy_pass electrs;
-
-                ssl_certificate /path/to/example.crt;
-                ssl_certificate_key /path/to/example.key;
-                ssl_session_cache shared:SSL:1m;
-                ssl_session_timeout 4h;
-                ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-                ssl_prefer_server_ciphers on;
-        }
-}
-```
-
-```bash
-$ sudo systemctl restart nginx
-$ electrum --oneserver --server=example:50002:s
-```
-
-Note: If you are connecting to electrs from Eclair Mobile or another similar client which does not allow self-signed SSL certificates, you can obtain a free SSL certificate as follows:
-
-1. Follow the instructions at https://certbot.eff.org/ to install the certbot on your system.
-2. When certbot obtains the SSL certificates for you, change the SSL paths in the nginx template above as follows:
-```
-ssl_certificate /etc/letsencrypt/live/<your-domain>/fullchain.pem;
-ssl_certificate_key /etc/letsencrypt/live/<your-domain>/privkey.pem;
-```
-
-### Tor hidden service
-
-Install Tor on your server and client machines (assuming Ubuntu/Debian):
-
-```
-$ sudo apt install tor
-```
-
-Add the following config to `/etc/tor/torrc`:
-```
-HiddenServiceDir /var/lib/tor/electrs_hidden_service/
-HiddenServiceVersion 3
-HiddenServicePort 50001 127.0.0.1:50001
-```
-
-If you use [the *beta* Debian repository](binaries.md#native-os-packages),
-it is cleaner to install `tor-hs-patch-config` using `apt` and then placing the configuration into a file inside `/etc/tor/hidden-services.d`.
-
-Restart the service:
-```
-$ sudo systemctl restart tor
-```
-
-Note: your server's onion address is stored under:
-```
-$ sudo cat /var/lib/tor/electrs_hidden_service/hostname
-<your-onion-address>.onion
-```
-
-On your client machine, run the following command (assuming Tor proxy service runs on port 9050):
-```
-$ electrum --oneserver --server <your-onion-address>.onion:50001:t --proxy socks5:127.0.0.1:9050
-```
-
-For more details, see http://docs.electrum.org/en/latest/tor.html.
-
-### Sample Systemd Unit File
-
-If you use [the *beta* Debian repository](binaries.md#native-os-packages), you should skip this section,
-as the appropriate systemd unit file is installed automatically.
-
-You may wish to have systemd manage electrs so that it's "always on".
-Here is a sample unit file (which assumes that the bitcoind unit file is `bitcoind.service`):
-
-```
+```ini
 [Unit]
-Description=Electrs
-After=bitcoind.service
+Description=FDCX Electrum server (electrs)
+After=fdcxd.service
 
 [Service]
-WorkingDirectory=/home/bitcoin/electrs
-ExecStart=/home/bitcoin/electrs/target/release/electrs --log-filters INFO --db-dir ./db --electrum-rpc-addr="127.0.0.1:50001"
-User=bitcoin
-Group=bitcoin
+WorkingDirectory=/home/fdcx/electrs
+ExecStart=/home/fdcx/electrs/target/release/electrs --network main --log-filters INFO --db-dir ./db
+User=fdcx
+Group=fdcx
 Type=simple
 KillMode=process
 TimeoutSec=60

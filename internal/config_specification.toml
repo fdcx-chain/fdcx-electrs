@@ -64,23 +64,23 @@ doc = "JSONRPC authentication cookie file (default: ~/.fdcx/.cookie, testnet: ~/
 name = "network"
 type = "crate::config::BitcoinNetwork"
 convert_into = "crate::bitcoin::Network"
-doc = "Select FDCX network ('main', 'testnet', 'testnet4', 'regtest' or 'signet')"
+doc = "Select FDCX network ('main', 'testnet' or 'regtest')"
 default = "Default::default()"
 
 [[param]]
 name = "electrum_rpc_addr"
 type = "crate::config::ResolvAddr"
-doc = "Electrum server JSONRPC 'addr:port' to listen on (default: '127.0.0.1:3332' for mainnet, '127.0.0.1:13332' for testnet, '127.0.0.1:13446' for regtest and '127.0.0.1:60601' for signet)"
+doc = "Electrum server JSONRPC 'addr:port' to listen on (default: '127.0.0.1:3332' for mainnet, '127.0.0.1:13332' for testnet and '127.0.0.1:13446' for regtest)"
 
 [[param]]
 name = "daemon_rpc_addr"
 type = "crate::config::ResolvAddr"
-doc = "fdcxd JSONRPC 'addr:port' to connect (default: 127.0.0.1:3328 for mainnet, 127.0.0.1:13328 for testnet, 127.0.0.1:13445 for regtest and 127.0.0.1:38332 for signet)"
+doc = "fdcxd JSONRPC 'addr:port' to connect (default: 127.0.0.1:3328 for mainnet, 127.0.0.1:13328 for testnet and 127.0.0.1:13445 for regtest)"
 
 [[param]]
 name = "monitoring_addr"
 type = "crate::config::ResolvAddr"
-doc = "Prometheus monitoring 'addr:port' to listen on (default: 127.0.0.1:4224 for mainnet, 127.0.0.1:14224 for testnet, 127.0.0.1:24224 for regtest and 127.0.0.1:34224 for signet)"
+doc = "Prometheus monitoring 'addr:port' to listen on (default: 127.0.0.1:4224 for mainnet, 127.0.0.1:14224 for testnet and 127.0.0.1:24224 for regtest)"
 
 [[param]]
 name = "wait_duration_secs"

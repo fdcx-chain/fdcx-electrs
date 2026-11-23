@@ -1,14 +1,12 @@
-# Security Policy
+# Security
 
-I highly recommend self-hosting electrs.
+Please report security issues in **fdcx-electrs** privately, by email to
+webmaster@feardc.net, rather than opening a public issue. Include enough detail
+to reproduce, and allow time for a fix before any public disclosure.
 
-Denial-of-Service attacks are excluded from the threat model - DO NOT share your electrs instance with untrusted users!
+Denial-of-service is outside the threat model: run fdcx-electrs for your own explorer or
+services, never as an open public server.
 
-## Reporting a Vulnerability
-
-Contact me at dev@romanzey.de and include the following:
-
-    Code – A proof of concept demonstrating the issue.
-    Description – A thorough explanation of the bug and its potential impact.
-
-In case you consider this a sensitive matter, I will provide instructions on how to set up a Signal encrypted channel.
+fdcx-electrs is a fork of electrs (see [README.md](README.md)); a vulnerability that also
+affects upstream electrs should additionally be reported to its maintainer, Roman Zeyde
+<dev@romanzey.de>.

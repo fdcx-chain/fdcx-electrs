@@ -1,5 +1,9 @@
 ## Monitoring
 
+fdcx-electrs is built without the metrics server by default; build it with
+`cargo build --release --features metrics` to get it. It listens on 127.0.0.1:4224 (mainnet),
+14224 (testnet) or 24224 (regtest).
+
 Indexing and serving metrics are exported via [Prometheus](https://github.com/tikv/rust-prometheus):
 
 ```bash

@@ -1,13 +1,12 @@
 [package]
 name = "electrs"
 version = "0.12.0"
-authors = ["Roman Zeyde <me@romanzey.de>"]
+authors = ["Roman Zeyde <me@romanzey.de>", "The FearDC developers"]
 description = "Electrum server for FDCX (FearDC), forked from electrs"
 license = "MIT"
-homepage = "https://github.com/romanz/electrs"
-repository = "https://github.com/romanz/electrs"
-keywords = ["bitcoin", "electrum", "server", "index", "database"]
-documentation = "https://docs.rs/electrs/"
+homepage = "https://feardc.net/"
+repository = "https://github.com/fdcx-chain/fdcx-electrs"
+keywords = ["fdcx", "feardc", "electrum", "server", "index"]
 readme = "README.md"
 edition = "2021"
 rust-version = "1.85.0"

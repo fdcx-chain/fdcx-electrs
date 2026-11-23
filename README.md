@@ -1,72 +1,63 @@
-![Logo](logo/logo.svg)
+# fdcx-electrs
 
-# Electrum Server in Rust
+Electrum server for **FDCX** (FearDC). A fork of [electrs](https://github.com/romanz/electrs)
+v0.12.0 (© Roman Zeyde, MIT) with FDCX defaults: network names, `fdcxd` ports, data directory
+and texts.
 
-[![CI](https://github.com/romanz/electrs/actions/workflows/rust.yml/badge.svg)](https://github.com/romanz/electrs/actions)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/romanz/electrs/compare)
-[![crates.io](https://img.shields.io/crates/v/electrs.svg)](https://crates.io/crates/electrs)
-[![gitter.im](https://badges.gitter.im/romanz/electrs.svg)](https://gitter.im/romanz/electrs)
+It keeps an index of every transaction input and output of the FDCX chain, so the balance and
+history of any address are answered at once. On FDCX it serves the block explorer's address pages
+and the wallet calls of the explorer API that the FearDC wallet uses. It speaks the
+[Electrum protocol v1.4](https://electrum-protocol.readthedocs.io/); Electrum wallets for Bitcoin
+can not use FDCX.
 
-An efficient re-implementation of Electrum Server, inspired by [ElectrumX](https://github.com/kyuupichan/electrumx), [Electrum Personal Server](https://github.com/chris-belcher/electrum-personal-server) and [bitcoincore-indexd](https://github.com/jonasschnelli/bitcoincore-indexd).
+> Status: testnet. Under active development.
 
-The motivation behind this project is to enable a user to self host an Electrum server,
-with required hardware resources not much beyond those of a [full node](https://en.bitcoin.it/wiki/Full_node#Why_should_you_use_a_full_node_wallet).
-The server indexes the entire Bitcoin blockchain, and the resulting index enables fast queries for any given user wallet,
-allowing the user to keep real-time track of balances and transaction history using the [Electrum wallet](https://electrum.org/).
-Since it runs on the user's own machine, there is no need for the wallet to communicate with external Electrum servers,
-thus preserving the privacy of the user's addresses and balances.
+## What it needs
 
-[BTC Prague 2024 dev/hack/day](https://btcprague.com/dev-hack-day/) slides are here: https://bit.ly/electrs
+- A synced `fdcxd` on the same machine with `rest=1` (blocks are read over REST) and without
+  pruning. `txindex` is not needed.
+- Login to `fdcxd`: its cookie file (default) or a user and password (`auth = "USER:PASSWORD"`).
+- Disk for the index, about a tenth of the node's `blocks` folder.
 
+Run it for your own explorer or services, not as a public server: it is built for few clients
+and has no protection against floods of requests.
 
-## Usage
+## Build (Linux)
 
-**Please prefer to use OUR usage guide!**
+Rust 1.85 or newer (from [rustup](https://rustup.rs)) and `libclang` (RocksDB is compiled in):
 
-External guides can be out-of-date and have various problems.
-At least double-check that the guide you're using is actively maintained.
-If you can't use our guide, please ask about what you don't understand or consider using automated deployments.
+```bash
+sudo apt install --no-install-recommends build-essential libclang-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
+cargo build --locked --release
+./target/release/electrs --version
+```
 
-Note that this implementation of Electrum server is optimized for **personal/small-scale (family/friends) usage**.
-It's a bad idea to run it publicly as it'd expose you to DoS and maybe also other attacks.
-If you want to run a public server you may be interested in the [Blockstream fork of electrs](https://github.com/Blockstream/electrs)
-which is better optimized for public usage at the cost of consuming *significantly* more resources.
+The Prometheus metrics server is left out by default; `cargo build --release --features metrics`
+adds it (see [doc/monitoring.md](doc/monitoring.md)).
 
- * [Installation from source](doc/install.md)
- * [Pre-built binaries](doc/binaries.md) (No official binaries available but a beta repository is available for installation)
- * [Configuration](doc/config.md)
- * [Usage](doc/usage.md)
- * [Monitoring](doc/monitoring.md)
- * [Upgrading](doc/upgrading.md) - **contains information about important changes from older versions**
+## Run
 
-## Features
+```bash
+./target/release/electrs --network main --db-dir ./db
+```
 
- * Supports Electrum protocol [v1.4](https://electrum-protocol.readthedocs.io/)
- * Maintains an index over transaction inputs and outputs, allowing fast balance queries
- * Fast synchronization of the Bitcoin blockchain (~6.5 hours for ~504GB @ August 2023) using HDD storage.
- * Low index storage overhead (~10%), relying on a local full node for transaction retrieval
- * Efficient mempool tracker (allowing better fee [estimation](https://github.com/spesmilo/electrum/blob/59c1d03f018026ac301c4e74facfc64da8ae4708/RELEASE-NOTES#L34-L46))
- * Low CPU & memory usage (after initial indexing)
- * [`txindex`](https://github.com/bitcoinbook/bitcoinbook/blob/develop/ch03_bitcoin-core.adoc#txindex) is not required for the Bitcoin node
- * Uses a single [RocksDB](https://github.com/spacejam/rust-rocksdb) database, for better consistency and crash recovery
+| Network (`--network`) | fdcxd RPC | Electrum server | Cookie file |
+| --- | --- | --- | --- |
+| `main` | 127.0.0.1:3328 | 127.0.0.1:3332 | `~/.fdcx/.cookie` |
+| `testnet` | 127.0.0.1:13328 | 127.0.0.1:13332 | `~/.fdcx/testnet3/.cookie` |
+| `regtest` | 127.0.0.1:13445 | 127.0.0.1:13446 | `~/.fdcx/regtest/.cookie` |
 
-## Altcoins
+The first start indexes the whole chain; the server answers once the index has caught up with the
+node. All options: `electrs --help` and [doc/config.md](doc/config.md).
 
-Altcoins are **not supported**!
-Forks of Bitcoin codebase that relax the consensus rules (hard forks) are also **not supported**.
+## License & provenance
 
-You may be able to find a fork of electrs that does support them, look around or make your own, just don't file issues/PRs here.
+MIT, inherited from electrs. Roman Zeyde's copyright stays in [LICENSE](LICENSE) next to ours.
 
-## Index database
-
-The database schema is described [here](doc/schema.md).
-
-## Contributing
-
-All contributions to this project are welcome. Please refer to the [Contributing Guidelines](CONTRIBUTING.md) for more details.
-
-## Logo
-
-[Our logo](logo/) is generously provided by [Dominik Průša](https://github.com/DominoPrusa) under the MIT license.
-Based on the [Electrum logo](https://github.com/spesmilo/electrum/blob/master/LICENCE)
-and the [Rust language logo](https://rustfoundation.org/policy/rust-trademark-policy).
+- **[CHANGELOG.md](CHANGELOG.md)**: what this fork changes.
+- **[RELEASE-NOTES.md](RELEASE-NOTES.md)**: upstream electrs history.
+- **[SECURITY.md](SECURITY.md)**: reporting security issues.
+- The index itself is the [bindex](https://github.com/romanz/bindex-rs) crate of the same author,
+  used unchanged ([doc/schema.md](doc/schema.md)).
