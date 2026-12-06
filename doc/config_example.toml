@@ -4,7 +4,7 @@
 # This example has only the most important settings, see `electrs --help` for all of them.
 
 # Cookie file of fdcxd, usually .cookie in its data folder (testnet: testnet3/.cookie)
-cookie_file = "/home/fdcx/.fdcx/.cookie"
+cookie_file = "REPLACE_WITH_PATH_TO/.fdcx/.cookie"
 
 # RPC address of fdcxd: 3328 mainnet, 13328 testnet, 13445 regtest
 daemon_rpc_addr = "127.0.0.1:3328"

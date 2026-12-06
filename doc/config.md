@@ -77,10 +77,10 @@ Description=FDCX Electrum server (electrs)
 After=fdcxd.service
 
 [Service]
-WorkingDirectory=/home/fdcx/electrs
-ExecStart=/home/fdcx/electrs/target/release/electrs --network main --log-filters INFO --db-dir ./db
-User=fdcx
-Group=fdcx
+WorkingDirectory=<path>/electrs
+ExecStart=<path>/electrs/target/release/electrs --network main --log-filters INFO --db-dir ./db
+User=<user>
+Group=<user>
 Type=simple
 KillMode=process
 TimeoutSec=60
