@@ -10,7 +10,7 @@ and the wallet calls of the explorer API that the FearDC wallet uses. It speaks 
 [Electrum protocol v1.4](https://electrum-protocol.readthedocs.io/); Electrum wallets for Bitcoin
 can not use FDCX.
 
-> Status: testnet. Under active development.
+> Status: mainnet since 2026-12-06. Under active development.
 
 ## What it needs
 
