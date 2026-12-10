@@ -13,6 +13,7 @@ mod electrum;
 mod mempool;
 mod merkle;
 mod metrics;
+mod note;
 mod server;
 mod signals;
 mod status;

@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde_derive::Deserialize;
 use serde_json::{self, json, Value};
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fmt;
 use std::iter::FromIterator;
 use std::net::SocketAddr;
@@ -21,6 +21,7 @@ use crate::{
     daemon::{extract_bitcoind_error, Daemon},
     merkle::Proof,
     metrics::{self, Histogram, Metrics},
+    note,
     signals::Signal,
     status::ScriptHashStatus,
     tracker::Tracker,
@@ -28,6 +29,12 @@ use crate::{
 
 const PROTOCOL_VERSION: &str = "1.4";
 const UNKNOWN_FEE: isize = -1; // (allowed by Electrum protocol)
+
+/// Subscribed addresses per connection (the explorer keeps at most 5000 on its one connection)
+const MAX_SUBSCRIPTIONS: usize = 10_000;
+
+/// Calls in one batch request (the same number as Fulcrum's default, so wallets already keep to it)
+const MAX_BATCH: usize = 345;
 
 const UNSUBSCRIBED_QUERY_MESSAGE: &str = "your wallet uses less efficient method of querying electrs, consider contacting the developer of your wallet. Reason:";
 
@@ -286,10 +293,12 @@ impl Rpc {
         let balance = match client.scripthashes.get(scripthash) {
             Some(status) => self.tracker.get_balance(status),
             None => {
-                info!(
-                    "{} blockchain.scripthash.get_balance called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
+                if note::due("unsubscribed") {
+                    info!(
+                        "{} blockchain.scripthash.get_balance called for unsubscribed scripthash",
+                        UNSUBSCRIBED_QUERY_MESSAGE
+                    );
+                }
                 self.tracker.get_balance(&self.new_status(*scripthash)?)
             }
         };
@@ -304,10 +313,12 @@ impl Rpc {
         let history_entries = match client.scripthashes.get(scripthash) {
             Some(status) => json!(status.get_history()),
             None => {
-                info!(
-                    "{} blockchain.scripthash.get_history called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
+                if note::due("unsubscribed") {
+                    info!(
+                        "{} blockchain.scripthash.get_history called for unsubscribed scripthash",
+                        UNSUBSCRIBED_QUERY_MESSAGE
+                    );
+                }
                 json!(self.new_status(*scripthash)?.get_history())
             }
         };
@@ -322,10 +333,12 @@ impl Rpc {
         let unspent_entries = match client.scripthashes.get(scripthash) {
             Some(status) => self.tracker.get_unspent(status),
             None => {
-                info!(
-                    "{} blockchain.scripthash.listunspent called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
+                if note::due("unsubscribed") {
+                    info!(
+                        "{} blockchain.scripthash.listunspent called for unsubscribed scripthash",
+                        UNSUBSCRIBED_QUERY_MESSAGE
+                    );
+                }
                 self.tracker.get_unspent(&self.new_status(*scripthash)?)
             }
         };
@@ -356,11 +369,16 @@ impl Rpc {
         client: &'a mut Client,
         scripthashes: &'a [ScriptHash],
     ) -> impl Iterator<Item = Result<Value>> + 'a {
+        // each new address once, and only as many as still fit into MAX_SUBSCRIPTIONS
+        let room = MAX_SUBSCRIPTIONS.saturating_sub(client.scripthashes.len());
+        let mut seen = HashSet::new();
         let new_scripthashes: Vec<ScriptHash> = scripthashes
             .iter()
             .copied()
-            .filter(|scripthash| !client.scripthashes.contains_key(scripthash))
+            .filter(|scripthash| !client.scripthashes.contains_key(scripthash) && seen.insert(*scripthash))
+            .take(room)
             .collect();
+        let looked_up: HashSet<ScriptHash> = new_scripthashes.iter().copied().collect();
 
         let mut results: HashMap<ScriptHash, Result<ScriptHashStatus>> = new_scripthashes
             .into_par_iter()
@@ -371,9 +389,17 @@ impl Rpc {
             let statushash = match client.scripthashes.entry(*scripthash) {
                 Entry::Occupied(e) => e.get().statushash(),
                 Entry::Vacant(e) => {
-                    let status = results
-                        .remove(scripthash)
-                        .expect("missing scripthash status")?; // return an error for failed subscriptions
+                    let status = match results.remove(scripthash) {
+                        Some(result) => result?, // return an error for failed subscriptions
+                        // the same address twice in one batch, its lookup failed above
+                        None if looked_up.contains(scripthash) => bail!("subscription failed"),
+                        None => {
+                            if note::due("subscriptions") {
+                                warn!("a connection reached {} subscriptions, more are refused", MAX_SUBSCRIPTIONS);
+                            }
+                            bail!("at most {} subscriptions per connection", MAX_SUBSCRIPTIONS)
+                        }
+                    };
                     e.insert(status).statushash()
                 }
             };
@@ -534,6 +560,15 @@ impl Rpc {
         };
 
         match calls {
+            Calls::Batch(batch) if batch.len() > MAX_BATCH => {
+                if note::due("batch") {
+                    warn!("a batch of {} calls refused, at most {}", batch.len(), MAX_BATCH);
+                }
+                error_msg(
+                    &Value::Null,
+                    RpcError::BadRequest(anyhow!("at most {} calls per batch", MAX_BATCH)),
+                )
+            }
             Calls::Batch(batch) => {
                 if let Some(result) = self.try_multi_call(client, &batch) {
                     return json!(result);
@@ -681,7 +716,9 @@ impl Params {
             "server.ping" => Params::Ping,
             "server.version" => Params::Version(convert(params)?),
             _ => {
-                warn!("unknown method {}", method);
+                if note::due("method") {
+                    warn!("unknown method {}", note::cut(method));
+                }
                 return Err(StandardError::MethodNotFound);
             }
         })
@@ -710,7 +747,9 @@ impl Call {
         match result {
             Ok(value) => result_msg(&self.id, value),
             Err(err) => {
-                warn!("RPC {} failed: {:#}", self.method, err);
+                if note::due("rpc") {
+                    warn!("RPC {} failed: {}", self.method, note::cut(&format!("{:#}", err)));
+                }
                 match err
                     .downcast_ref::<jsonrpc::Error>()
                     .and_then(extract_bitcoind_error)
@@ -743,9 +782,10 @@ fn convert<T>(params: Value) -> std::result::Result<T, StandardError>
 where
     T: serde::de::DeserializeOwned,
 {
-    let params_str = params.to_string();
-    serde_json::from_value(params).map_err(|err| {
-        warn!("invalid params {}: {}", params_str, err);
+    <T as serde::Deserialize>::deserialize(&params).map_err(|err| {
+        if note::due("params") {
+            warn!("invalid params {}: {}", note::cut(&params.to_string()), err);
+        }
         StandardError::InvalidParams
     })
 }
@@ -773,12 +813,16 @@ fn parse_requests(line: &str) -> Result<Requests, StandardError> {
             // parse RPC from JSON
             Ok(requests) => Ok(requests),
             Err(err) => {
-                warn!("invalid RPC request ({:?}): {}", line, err);
+                if note::due("request") {
+                    warn!("invalid RPC request ({:?}): {}", note::cut(line), err);
+                }
                 Err(StandardError::InvalidRequest)
             }
         },
         Err(err) => {
-            warn!("invalid JSON ({:?}): {}", line, err);
+            if note::due("request") {
+                warn!("invalid JSON ({:?}): {}", note::cut(line), err);
+            }
             Err(StandardError::ParseError)
         }
     }
