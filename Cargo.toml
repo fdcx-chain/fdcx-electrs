@@ -50,3 +50,7 @@ configure_me_codegen = { version = "0.4.8", default-features = false }
 bitcoin-test-data = "0.2.0"
 hex_lit = "0.1.1"
 tempfile = "3.25"
+
+# bindex 0.1.2 from crates.io (MIT, Roman Zeyde) with our RocksDB log limits in bindex/src/db.rs
+[patch.crates-io]
+bindex = { path = "bindex" }

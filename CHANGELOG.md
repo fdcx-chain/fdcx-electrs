@@ -17,6 +17,8 @@ Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 - Default data directory `~/.fdcx`.
 - Help texts, messages and the server banner name FDCX and `fdcxd`; `--network` lists main, testnet and regtest.
 - Built without the Prometheus metrics server by default (`--features metrics` adds it).
+- RocksDB info log rolls at 10 MB with 2 old files and no statistics dumps, manifest rolls at 64 MB
+  (`bindex` 0.1.2 kept in `bindex/`).
 - README, configuration docs and example config for FDCX; security reports and contributions go to FDCX,
   package metadata points to `fdcx-chain/fdcx-electrs`, our copyright line next to Roman Zeyde's.
 
