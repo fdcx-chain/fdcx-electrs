@@ -9,7 +9,13 @@ use rust_rocksdb as rocksdb;
 pub struct DB {
     db: rocksdb::DB,
     compacting: bool,
+    blocks_since_merge: usize,
 }
+
+/// `headers` and `txpos` keys only rise, so RocksDB moves each flushed file to the last level
+/// without merging it (about 2 files per block, forever); they are merged at open and after
+/// every this many indexed blocks (small, well under a second)
+const MERGE_EVERY_BLOCKS: usize = 100;
 
 fn default_opts() -> rocksdb::Options {
     let mut opts = rocksdb::Options::default();
@@ -81,6 +87,7 @@ impl DB {
         let store = Self {
             db,
             compacting: false,
+            blocks_since_merge: 0,
         };
 
         if let Some(config) = store.get_config()? {
@@ -103,7 +110,32 @@ impl DB {
                 metadata.size as f64 / 1e6
             );
         }
+        info!("CF {HEADERS_CF} and {TXPOS_CF} are merged every {MERGE_EVERY_BLOCKS} blocks");
+        store.merge_rising_key_cfs();
         Ok(store)
+    }
+
+    /// Merge the files of the column families whose keys only rise into one each
+    fn merge_rising_key_cfs(&self) {
+        let mut opts = rocksdb::CompactOptions::default();
+        opts.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        for cf_name in [HEADERS_CF, TXPOS_CF] {
+            let cf = self.cf(cf_name);
+            let before = self.db.get_column_family_metadata_cf(cf).file_count;
+            self.db
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &opts);
+            let after = self.db.get_column_family_metadata_cf(cf).file_count;
+            info!("CF {cf_name}: merged {before} files into {after}");
+        }
+    }
+
+    /// Count indexed blocks, merging the rising-key column families every MERGE_EVERY_BLOCKS
+    pub fn blocks_indexed(&mut self, blocks: usize) {
+        self.blocks_since_merge += blocks;
+        if self.blocks_since_merge >= MERGE_EVERY_BLOCKS {
+            self.blocks_since_merge = 0;
+            self.merge_rising_key_cfs();
+        }
     }
 
     fn get_config(&self) -> Result<Option<Config>, rocksdb::Error> {

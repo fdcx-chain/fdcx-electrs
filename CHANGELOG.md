@@ -3,7 +3,13 @@
 Changes in **fdcx-electrs** relative to upstream **electrs** (© Roman Zeyde, MIT).
 Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 
-## [Unreleased]
+## [0.12.1] - 2026-12-11
+
+### Fixed
+
+- Index files of `headers` and `txpos` are merged at start and every 100 blocks, their count no longer grows with each block.
+
+## [0.12.0] - 2026-12-10
 
 ### Added
 

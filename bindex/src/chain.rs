@@ -296,6 +296,7 @@ impl IndexedChain {
         stats.elapsed = t.elapsed();
         if stats.indexed_blocks > 0 {
             self.store.flush()?;
+            self.store.blocks_indexed(stats.indexed_blocks);
             info!(
                 "block={} height={}: indexed {} blocks, {:.3}[MB], dt = {:.3}[s]: {:.3} [ms/block], {:.3} [MB/block], {:.3} [MB/s]",
                 self.headers.tip_hash(),
