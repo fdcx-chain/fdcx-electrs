@@ -5,6 +5,11 @@ Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 
 ## [0.12.1] - 2026-12-11
 
+### Added
+
+- Addresses asked without a subscription that have 100 transactions or more are kept between calls (200,000
+  transactions in all), a later call reads only what is new since.
+
 ### Fixed
 
 - Index files of `headers` and `txpos` are merged at start and every 100 blocks, their count no longer grows with each block.

@@ -15,6 +15,7 @@ use std::fmt;
 use std::iter::FromIterator;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::{
     config::{Config, ELECTRS_VERSION},
@@ -37,6 +38,83 @@ const MAX_SUBSCRIPTIONS: usize = 10_000;
 const MAX_BATCH: usize = 345;
 
 const UNSUBSCRIBED_QUERY_MESSAGE: &str = "your wallet uses less efficient method of querying electrs, consider contacting the developer of your wallet. Reason:";
+
+/// An address asked without a subscription is kept for later calls when it has at least this many transactions
+/// (a smaller one is looked up again quickly)
+const KEPT_MIN_TXS: usize = 100;
+
+/// Transactions of all kept addresses together (about 300 bytes each in memory); above it the longest unasked
+/// address is dropped
+const KEPT_MAX_TXS: usize = 200_000;
+
+/// Addresses asked without a subscription, kept between calls. A later call reads only the blocks and mempool
+/// since its last call.
+#[derive(Default)]
+struct Kept {
+    entries: HashMap<ScriptHash, KeptEntry>,
+    txs: usize, // transactions of all entries together
+    turn: u64,  // counts the keep calls, for the longest unasked entry
+}
+
+struct KeptEntry {
+    status: ScriptHashStatus,
+    txs: usize,
+    turn: u64,
+}
+
+impl Kept {
+    fn take(&mut self, scripthash: &ScriptHash) -> Option<ScriptHashStatus> {
+        let entry = self.entries.remove(scripthash)?;
+        self.txs -= entry.txs;
+        Some(entry.status)
+    }
+
+    fn keep(&mut self, scripthash: ScriptHash, status: ScriptHashStatus) {
+        let txs = status.tx_count();
+        if txs < KEPT_MIN_TXS {
+            return;
+        }
+        if txs > KEPT_MAX_TXS {
+            if note::due("kept_big") {
+                info!(
+                    "an address with {} transactions is not kept, more than the {} kept addresses may hold",
+                    txs, KEPT_MAX_TXS
+                );
+            }
+            return;
+        }
+        self.turn += 1;
+        let entry = KeptEntry {
+            status,
+            txs,
+            turn: self.turn,
+        };
+        if let Some(old) = self.entries.insert(scripthash, entry) {
+            self.txs -= old.txs;
+        }
+        self.txs += txs;
+        let mut dropped = 0;
+        // the new entry has the highest turn and fits alone, so it is never the one dropped
+        while self.txs > KEPT_MAX_TXS {
+            let oldest = match self.entries.iter().min_by_key(|(_, e)| e.turn) {
+                Some((scripthash, _)) => *scripthash,
+                None => break,
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.txs -= old.txs;
+            }
+            dropped += 1;
+        }
+        if dropped > 0 && note::due("kept_full") {
+            info!(
+                "kept addresses reached {} transactions, {} longest unasked dropped ({} kept)",
+                KEPT_MAX_TXS,
+                dropped,
+                self.entries.len()
+            );
+        }
+    }
+}
 
 /// Per-client Electrum protocol state
 #[derive(Default)]
@@ -172,6 +250,7 @@ pub struct Rpc {
     signal: Signal,
     banner: String,
     addr: SocketAddr,
+    kept: Mutex<Kept>,
 }
 
 impl Rpc {
@@ -187,6 +266,10 @@ impl Rpc {
         let tracker = Tracker::new(config, metrics)?;
         let signal = Signal::new();
         let daemon = Daemon::connect(config, signal.exit_flag())?;
+        info!(
+            "addresses asked without subscription are kept when they have at least {} transactions, at most {} transactions in all",
+            KEPT_MIN_TXS, KEPT_MAX_TXS
+        );
         Ok(Self {
             tracker,
             rpc_duration,
@@ -194,7 +277,12 @@ impl Rpc {
             signal,
             banner: config.server_banner.clone(),
             addr: config.electrum_rpc_addr,
+            kept: Mutex::new(Kept::default()),
         })
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn signal(&self) -> &Signal {
@@ -299,7 +387,10 @@ impl Rpc {
                         UNSUBSCRIBED_QUERY_MESSAGE
                     );
                 }
-                self.tracker.get_balance(&self.new_status(*scripthash)?)
+                let status = self.fresh_status(*scripthash)?;
+                let balance = self.tracker.get_balance(&status);
+                self.kept().keep(*scripthash, status);
+                balance
             }
         };
         Ok(json!(balance))
@@ -319,7 +410,10 @@ impl Rpc {
                         UNSUBSCRIBED_QUERY_MESSAGE
                     );
                 }
-                json!(self.new_status(*scripthash)?.get_history())
+                let status = self.fresh_status(*scripthash)?;
+                let history = json!(status.get_history());
+                self.kept().keep(*scripthash, status);
+                history
             }
         };
         Ok(history_entries)
@@ -339,7 +433,10 @@ impl Rpc {
                         UNSUBSCRIBED_QUERY_MESSAGE
                     );
                 }
-                self.tracker.get_unspent(&self.new_status(*scripthash)?)
+                let status = self.fresh_status(*scripthash)?;
+                let unspent = self.tracker.get_unspent(&status);
+                self.kept().keep(*scripthash, status);
+                unspent
             }
         };
         Ok(json!(unspent_entries))
@@ -382,7 +479,7 @@ impl Rpc {
 
         let mut results: HashMap<ScriptHash, Result<ScriptHashStatus>> = new_scripthashes
             .into_par_iter()
-            .map(|scripthash| (scripthash, self.new_status(scripthash)))
+            .map(|scripthash| (scripthash, self.fresh_status(scripthash)))
             .collect();
 
         scripthashes.iter().map(move |scripthash| {
@@ -407,8 +504,11 @@ impl Rpc {
         })
     }
 
-    fn new_status(&self, scripthash: ScriptHash) -> Result<ScriptHashStatus> {
-        let mut status = ScriptHashStatus::new(scripthash);
+    /// Status of an address not subscribed on this connection: a kept one is brought up to date with the blocks
+    /// and mempool since its last call, any other is looked up in full. A subscription takes the kept one over.
+    fn fresh_status(&self, scripthash: ScriptHash) -> Result<ScriptHashStatus> {
+        let kept = self.kept().take(&scripthash); // note: the lock ends here, the lookup runs without it
+        let mut status = kept.unwrap_or_else(|| ScriptHashStatus::new(scripthash));
         self.tracker.update_scripthash_status(&mut status)?;
         Ok(status)
     }

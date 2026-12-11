@@ -271,6 +271,11 @@ impl ScriptHashStatus {
         &self.history
     }
 
+    /// Number of confirmed and mempool transactions held for this scripthash
+    pub(crate) fn tx_count(&self) -> usize {
+        self.confirmed.values().map(Vec::len).sum::<usize>() + self.mempool.len()
+    }
+
     /// Collect all confirmed history entries (in block order).
     fn get_confirmed_history(&self) -> Vec<HistoryEntry> {
         self.confirmed_height_entries()
