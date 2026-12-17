@@ -149,11 +149,16 @@ fn subscribed_weight(status: &ScriptHashStatus) -> usize {
 
 /// Counts a new subscription of `weight` toward SUBSCRIBED_MAX, false when it does not fit
 fn count_subscription(subscribed: &AtomicUsize, weight: usize) -> bool {
-    subscribed
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |all| {
-            (all + weight <= SUBSCRIBED_MAX).then_some(all + weight)
-        })
-        .is_ok()
+    let mut all = subscribed.load(Ordering::Acquire);
+    loop {
+        if all + weight > SUBSCRIBED_MAX {
+            return false;
+        }
+        match subscribed.compare_exchange_weak(all, all + weight, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(now) => all = now, // another connection counted meanwhile, try again with its sum
+        }
+    }
 }
 
 #[derive(Deserialize)]
