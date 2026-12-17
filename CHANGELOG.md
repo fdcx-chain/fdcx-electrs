@@ -3,6 +3,16 @@
 Changes in **fdcx-electrs** relative to upstream **electrs** (© Roman Zeyde, MIT).
 Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 
+## [0.12.2] - 2026-12-17
+
+### Changed
+
+- Every connection has its own writer: a client that reads slowly waits alone.
+- At most 16 requests of one connection wait for their answers.
+- New blocks and mempool are synced at least every `wait_duration_secs`, also while requests keep coming.
+- A batch answer is at most 16 MB, the calls past it answer an error.
+- Subscriptions of all connections together are limited; past it a subscription answers an error, calls without one still work.
+
 ## [0.12.1] - 2026-12-11
 
 ### Added

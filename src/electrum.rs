@@ -15,7 +15,10 @@ use std::fmt;
 use std::iter::FromIterator;
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex, MutexGuard,
+};
 
 use crate::{
     config::{Config, ELECTRS_VERSION},
@@ -34,8 +37,17 @@ const UNKNOWN_FEE: isize = -1; // (allowed by Electrum protocol)
 /// Subscribed addresses per connection (the explorer keeps at most 5000 on its one connection)
 const MAX_SUBSCRIPTIONS: usize = 10_000;
 
+/// Subscriptions of all connections together: each address counts its transactions plus one (about 300 bytes each in
+/// memory, synced on every new block and mempool change). Past it a new subscription is refused; the calls without one
+/// still work (the explorer then asks that way).
+const SUBSCRIBED_MAX: usize = 2_000_000;
+
 /// Calls in one batch request (the same number as Fulcrum's default, so wallets already keep to it)
 const MAX_BATCH: usize = 345;
+
+/// One batch answer at most this long: the calls past it answer an error instead of being run. A single call is never
+/// cut (the history of a big address can be longer).
+const MAX_ANSWER: usize = 16 << 20;
 
 const UNSUBSCRIBED_QUERY_MESSAGE: &str = "your wallet uses less efficient method of querying electrs, consider contacting the developer of your wallet. Reason:";
 
@@ -117,10 +129,31 @@ impl Kept {
 }
 
 /// Per-client Electrum protocol state
-#[derive(Default)]
 pub struct Client {
     tip: Option<BlockHash>,
     scripthashes: HashMap<ScriptHash, ScriptHashStatus>,
+    counted: usize,               // this client's part of `subscribed`
+    subscribed: Arc<AtomicUsize>, // subscriptions of all clients, counted as SUBSCRIBED_MAX counts them
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.subscribed.fetch_sub(self.counted, Ordering::AcqRel);
+    }
+}
+
+/// What one subscribed address counts toward SUBSCRIBED_MAX
+fn subscribed_weight(status: &ScriptHashStatus) -> usize {
+    status.get_history().len() + 1
+}
+
+/// Counts a new subscription of `weight` toward SUBSCRIBED_MAX, false when it does not fit
+fn count_subscription(subscribed: &AtomicUsize, weight: usize) -> bool {
+    subscribed
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |all| {
+            (all + weight <= SUBSCRIBED_MAX).then_some(all + weight)
+        })
+        .is_ok()
 }
 
 #[derive(Deserialize)]
@@ -251,6 +284,7 @@ pub struct Rpc {
     banner: String,
     addr: SocketAddr,
     kept: Mutex<Kept>,
+    subscribed: Arc<AtomicUsize>, // subscriptions of all clients, counted as SUBSCRIBED_MAX counts them
 }
 
 impl Rpc {
@@ -270,6 +304,10 @@ impl Rpc {
             "addresses asked without subscription are kept when they have at least {} transactions, at most {} transactions in all",
             KEPT_MIN_TXS, KEPT_MAX_TXS
         );
+        info!(
+            "at most {} batch answer bytes, {} subscriptions per connection, {} transactions + addresses subscribed in all",
+            MAX_ANSWER, MAX_SUBSCRIPTIONS, SUBSCRIBED_MAX
+        );
         Ok(Self {
             tracker,
             rpc_duration,
@@ -278,7 +316,18 @@ impl Rpc {
             banner: config.server_banner.clone(),
             addr: config.electrum_rpc_addr,
             kept: Mutex::new(Kept::default()),
+            subscribed: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// State of a new connection
+    pub fn new_client(&self) -> Client {
+        Client {
+            tip: None,
+            scripthashes: HashMap::new(),
+            counted: 0,
+            subscribed: Arc::clone(&self.subscribed),
+        }
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
@@ -295,7 +344,7 @@ impl Rpc {
 
     pub fn update_client(&self, client: &mut Client) -> Result<Vec<String>> {
         let headers = self.tracker.headers();
-        let mut notifications = client
+        let notifications = client
             .scripthashes
             .par_iter_mut()
             .filter_map(|(scripthash, status)| -> Option<Result<Value>> {
@@ -308,8 +357,16 @@ impl Rpc {
                     Err(e) => Some(Err(e)),
                 }
             })
-            .collect::<Result<Vec<Value>>>()
-            .context("failed to update status")?;
+            .collect::<Result<Vec<Value>>>();
+        // new transactions of subscribed addresses count too (they are not refused, only new subscriptions are)
+        let counted: usize = client.scripthashes.values().map(subscribed_weight).sum();
+        if counted >= client.counted {
+            self.subscribed.fetch_add(counted - client.counted, Ordering::AcqRel);
+        } else {
+            self.subscribed.fetch_sub(client.counted - counted, Ordering::AcqRel);
+        }
+        client.counted = counted;
+        let mut notifications = notifications.context("failed to update status")?;
 
         if let Some(old_tip) = client.tip {
             let new_tip = headers.tip().unwrap();
@@ -457,7 +514,15 @@ impl Rpc {
         client: &mut Client,
         (scripthash,): &(ScriptHash,),
     ) -> Result<Value> {
-        let removed = client.scripthashes.remove(scripthash).is_some();
+        let removed = match client.scripthashes.remove(scripthash) {
+            Some(status) => {
+                let weight = subscribed_weight(&status).min(client.counted);
+                client.counted -= weight;
+                self.subscribed.fetch_sub(weight, Ordering::AcqRel);
+                true
+            }
+            None => false,
+        };
         Ok(json!(removed))
     }
 
@@ -497,6 +562,17 @@ impl Rpc {
                             bail!("at most {} subscriptions per connection", MAX_SUBSCRIPTIONS)
                         }
                     };
+                    let weight = subscribed_weight(&status);
+                    if !count_subscription(&client.subscribed, weight) {
+                        if note::due("subscribed") {
+                            warn!(
+                                "subscriptions of all connections reached {} transactions + addresses, more are refused",
+                                SUBSCRIBED_MAX
+                            );
+                        }
+                        bail!("server is busy, ask without subscribing");
+                    }
+                    client.counted += weight;
                     e.insert(status).statushash()
                 }
             };
@@ -649,14 +725,15 @@ impl Rpc {
                     .map(Calls::parse)
                     .map_err(error_msg_no_id)
             })
-            .map(|calls| self.handle_calls(client, calls).to_string())
+            .map(|calls| self.handle_calls(client, calls))
             .collect()
     }
 
-    fn handle_calls(&self, client: &mut Client, calls: Result<Calls, Value>) -> Value {
+    fn handle_calls(&self, client: &mut Client, calls: Result<Calls, Value>) -> String {
         let calls: Calls = match calls {
             Ok(calls) => calls,
-            Err(response) => return response, // JSON parsing failed - the response does not contain request id
+            // JSON parsing failed - the response does not contain request id
+            Err(response) => return response.to_string(),
         };
 
         match calls {
@@ -668,18 +745,52 @@ impl Rpc {
                     &Value::Null,
                     RpcError::BadRequest(anyhow!("at most {} calls per batch", MAX_BATCH)),
                 )
+                .to_string()
             }
             Calls::Batch(batch) => {
                 if let Some(result) = self.try_multi_call(client, &batch) {
-                    return json!(result);
+                    return json!(result).to_string();
                 }
-                json!(batch
-                    .into_iter()
-                    .map(|result| self.single_call(client, result))
-                    .collect::<Vec<Value>>())
+                self.batch_answer(client, batch)
             }
-            Calls::Single(result) => self.single_call(client, result),
+            Calls::Single(result) => self.single_call(client, result).to_string(),
         }
+    }
+
+    /// The answers of a batch as one JSON array, built call by call; once it is over MAX_ANSWER the remaining calls
+    /// answer an error instead of being run
+    fn batch_answer(&self, client: &mut Client, batch: Vec<Result<Call, Value>>) -> String {
+        let mut answer = String::from("[");
+        let mut refused = 0;
+        for (i, call) in batch.into_iter().enumerate() {
+            if i > 0 {
+                answer.push(',');
+            }
+            let value = if answer.len() <= MAX_ANSWER {
+                self.single_call(client, call)
+            } else {
+                refused += 1;
+                match call {
+                    Ok(call) => error_msg(
+                        &call.id,
+                        RpcError::BadRequest(anyhow!(
+                            "batch answer over {} bytes, ask in smaller batches",
+                            MAX_ANSWER
+                        )),
+                    ),
+                    Err(response) => response,
+                }
+            };
+            answer.push_str(&value.to_string());
+        }
+        answer.push(']');
+        if refused > 0 && note::due("answer") {
+            warn!(
+                "a batch answer passed {} bytes, its last {} calls answered an error",
+                MAX_ANSWER, refused
+            );
+        }
+        answer
     }
 
     fn try_multi_call(
