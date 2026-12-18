@@ -53,6 +53,7 @@ sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw3
 rustup target add x86_64-pc-windows-gnu
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export RUSTFLAGS="-C link-arg=-static"
+export CXXSTDLIB_x86_64_pc_windows_gnu="static:-bundle=stdc++"
 export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="--sysroot=/usr/x86_64-w64-mingw32"
 cargo build --locked --release --target x86_64-pc-windows-gnu
 ```
