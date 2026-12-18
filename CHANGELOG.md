@@ -3,6 +3,17 @@
 Changes in **fdcx-electrs** relative to upstream **electrs** (© Roman Zeyde, MIT).
 Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 
+## [0.12.3] - 2026-12-18
+
+### Added
+
+- `coin = "ltc"` indexes the Litecoin chain from Litecoin Core (`rest=1`, `rpcserialversion=1`).
+- Builds for Windows, cross built on Linux.
+
+### Changed
+
+- An invalid mempool transaction is logged at most once a minute.
+
 ## [0.12.2] - 2026-12-17
 
 ### Changed

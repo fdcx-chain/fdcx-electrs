@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::{config::Config, signals::ExitFlag};
+use crate::{config::Config, note, signals::ExitFlag};
 
 enum PollResult {
     Done(Result<()>),
@@ -305,10 +305,13 @@ impl Daemon {
                         None
                     }
                 }?;
+                // asked again on every mempool sync (a Litecoin MWEB-only transaction reads as invalid)
                 match deserialize(&tx_bytes) {
                     Ok(tx) => Some(tx),
                     Err(err) => {
-                        warn!("got invalid tx {}: {}", tx_hex, err);
+                        if note::due("invalid_mempool_tx") {
+                            warn!("got invalid tx {}: {}", note::cut(&tx_hex), err);
+                        }
                         None
                     }
                 }

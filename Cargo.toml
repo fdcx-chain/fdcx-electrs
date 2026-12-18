@@ -1,6 +1,6 @@
 [package]
 name = "electrs"
-version = "0.12.2"
+version = "0.12.3"
 authors = ["Roman Zeyde <me@romanzey.de>", "FearDC Team"]
 description = "Electrum server for FDCX (FearDC), forked from electrs"
 license = "MIT"
@@ -51,6 +51,7 @@ bitcoin-test-data = "0.2.0"
 hex_lit = "0.1.1"
 tempfile = "3.25"
 
-# bindex 0.1.2 from crates.io (MIT, Roman Zeyde) with our RocksDB log limits in bindex/src/db.rs
+# bindex 0.1.2 from crates.io (MIT, Roman Zeyde) with our RocksDB log limits in bindex/src/db.rs and the outpoint
+# table for nodes without /rest/spenttxouts/ (Litecoin Core)
 [patch.crates-io]
 bindex = { path = "bindex" }

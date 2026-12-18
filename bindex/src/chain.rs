@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::{
     path::{Path, PathBuf},
@@ -9,6 +10,20 @@ use bitcoin::{hashes::Hash, Network};
 use log::*;
 
 use crate::{client, db, headers, index, Location};
+
+/// Undo of spent outputs is kept for this many last blocks (a deeper reorg needs a reindex)
+pub const UNDO_BLOCKS: usize = 1000;
+
+/// What the node's REST interface gives besides whole blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `/rest/spenttxouts/` and `/rest/blockpart/` (FDCX Core): spent outputs and single transactions come from
+    /// the node.
+    Rest,
+    /// Whole blocks only (Litecoin Core, Bitcoin Core 0.21 base, run with `rpcserialversion=1` so blocks come without
+    /// MWEB data): spent outputs come from the index's own outpoint table, a transaction is cut from its block.
+    BlocksOnly,
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -32,6 +47,18 @@ pub enum Error {
 
     #[error("block not found: {0}")]
     BlockNotFound(#[from] headers::Reorg),
+
+    #[error("block {0} can not be read ({1}); a Litecoin node needs rpcserialversion=1")]
+    BlockNotReadable(bitcoin::BlockHash, bitcoin::consensus::encode::Error),
+
+    #[error("output {0} spent in block {1} is not in the outpoint table, reindex")]
+    MissingOutput(bitcoin::OutPoint, bitcoin::BlockHash),
+
+    #[error("no undo for block {0} (kept for the last {UNDO_BLOCKS} blocks), reindex")]
+    MissingUndo(bitcoin::BlockHash),
+
+    #[error("transaction position {0:?} is outside block {1}")]
+    BadTxPos(index::TxBlockPos, bitcoin::BlockHash),
 }
 
 #[derive(Debug)]
@@ -58,12 +85,14 @@ pub struct IndexedChain {
     headers: headers::Headers,
     client: client::Client,
     store: db::DB,
+    source: Source,
 }
 
 #[derive(Debug)]
 pub struct Config {
     db_path: PathBuf,
     url: String,
+    source: Source,
 }
 
 struct HeaderChunk {
@@ -80,7 +109,7 @@ impl HeaderChunk {
 struct PerBlockData {
     blockhash: BlockHash,
     block_bytes: index::BlockBytes,
-    spent_bytes: index::SpentBytes,
+    spent: index::Spent,
     txs_count: u32,
 }
 
@@ -119,11 +148,11 @@ impl<'a> Builder<'a> {
                 let PerBlockData {
                     blockhash,
                     block_bytes,
-                    spent_bytes,
+                    spent,
                     txs_count,
                 } = data;
                 assert_eq!(txnum_range.len(), *txs_count);
-                index::Batch::build(txnum_range, *blockhash, block_bytes, spent_bytes)
+                index::Batch::build(txnum_range, *blockhash, block_bytes, spent)
             })
             .collect::<Result<Vec<_>, index::Error>>()?;
         let mut tip = self.tip;
@@ -147,7 +176,16 @@ impl IndexedChain {
     ) -> Result<Self, Error> {
         let db_path = db_dir.as_ref().to_path_buf().join(network.to_string());
         let url = url.unwrap_or_else(|| format!("http://localhost:{}", default_rpc_port(network)));
-        Self::from_config(Config { db_path, url })
+        Self::open_at(db_path, url, Source::Rest)
+    }
+
+    /// Open the index in `db_path` for the node at `url` (e.g. "http://hostname:8332").
+    pub fn open_at(db_path: PathBuf, url: String, source: Source) -> Result<Self, Error> {
+        Self::from_config(Config {
+            db_path,
+            url,
+            source,
+        })
     }
 
     fn from_config(config: Config) -> Result<Self, Error> {
@@ -161,24 +199,39 @@ impl IndexedChain {
         let genesis_hash = client.get_blockhash_by_height(0)?;
         let genesis_block = client.get_block_bytes(genesis_hash)?;
 
-        // make sure bitcoind supports the required REST API endpoints
-        // * /rest/getspenttxouts/ (added in https://github.com/bitcoin/bitcoin/pull/32540)
-        match client.get_spent_bytes(genesis_hash) {
-            Err(client::Error::Http(ureq::Error::StatusCode(404))) => Err(Error::NotSupported)?,
-            res => res?,
-        };
-        // * /rest/blockpart/ (added in https://github.com/bitcoin/bitcoin/pull/33657)
-        let txpos = index::TxBlockPos {
-            offset: 0,
-            size: genesis_block
-                .len()
-                .try_into()
-                .expect("too large genesis block"),
-        };
-        match client.get_block_part(genesis_hash, txpos) {
-            Err(client::Error::Http(ureq::Error::StatusCode(404))) => Err(Error::NotSupported)?,
-            res => assert_eq!(index::BlockBytes::new(res?), genesis_block),
-        };
+        match config.source {
+            Source::Rest => {
+                // make sure bitcoind supports the required REST API endpoints
+                // * /rest/getspenttxouts/ (added in https://github.com/bitcoin/bitcoin/pull/32540)
+                match client.get_spent_bytes(genesis_hash) {
+                    Err(client::Error::Http(ureq::Error::StatusCode(404))) => {
+                        Err(Error::NotSupported)?
+                    }
+                    res => res?,
+                };
+                // * /rest/blockpart/ (added in https://github.com/bitcoin/bitcoin/pull/33657)
+                let txpos = index::TxBlockPos {
+                    offset: 0,
+                    size: genesis_block
+                        .len()
+                        .try_into()
+                        .expect("too large genesis block"),
+                };
+                match client.get_block_part(genesis_hash, txpos) {
+                    Err(client::Error::Http(ureq::Error::StatusCode(404))) => {
+                        Err(Error::NotSupported)?
+                    }
+                    res => assert_eq!(index::BlockBytes::new(res?), genesis_block),
+                };
+            }
+            Source::BlocksOnly => {
+                // the genesis block must read as a plain block (no MWEB data from a Litecoin node)
+                compute_spent(genesis_hash, &genesis_block, &mut HashMap::new(), |_| Ok(None))?;
+                info!(
+                    "spent outputs from the own outpoint table, undo kept for the last {UNDO_BLOCKS} blocks"
+                );
+            }
+        }
 
         let store = db::DB::open(config.db_path)?;
         let headers = headers::Headers::new(store.headers()?);
@@ -197,6 +250,7 @@ impl IndexedChain {
             headers,
             client,
             store,
+            source: config.source,
         })
     }
 
@@ -205,11 +259,18 @@ impl IndexedChain {
             .headers
             .pop()
             .expect("cannot drop tip of an empty chain");
+        // the outputs a stale block spent are gone from the outpoint table, its undo has them
+        let undo = match self.source {
+            Source::Rest => None,
+            Source::BlocksOnly => Some(
+                self.store
+                    .get_undo(stale.next_txnum())?
+                    .ok_or(Error::MissingUndo(stale.hash()))?,
+            ),
+        };
         // "Re-index" stale block in order to delete its entries from the DB
-        // let stale_hash = stale.hash();
-        // let mut builder: index::IndexBuilder = index::IndexBuilder::new(self.headers.tip());
-        // builder.add(stale_hash, &self.fetch_data(stale_hash)?)?;
-        self.store.delete(&self.index(&[*stale.header()], None)?)?;
+        self.store
+            .delete(&self.index(&[*stale.header()], None, undo.as_ref())?)?;
         Ok(stale.hash())
     }
 
@@ -235,33 +296,59 @@ impl IndexedChain {
         }
     }
 
-    fn fetch_data(&self, blockhash: BlockHash) -> Result<PerBlockData, Error> {
+    /// Block bytes, and its spent outputs when the node gives them.
+    fn fetch_data(
+        &self,
+        blockhash: BlockHash,
+    ) -> Result<(index::BlockBytes, Option<index::SpentBytes>), Error> {
         // TODO: can be done concurrently
         let block_bytes = self.client.get_block_bytes(blockhash)?;
-        let spent_bytes = self.client.get_spent_bytes(blockhash)?;
-        let txs_count = block_bytes.txs_count();
-        assert_eq!(txs_count, spent_bytes.txs_count());
-        Ok(PerBlockData {
-            blockhash,
-            block_bytes,
-            spent_bytes,
-            txs_count,
-        })
+        let spent_bytes = match self.source {
+            Source::Rest => Some(self.client.get_spent_bytes(blockhash)?),
+            Source::BlocksOnly => None,
+        };
+        Ok((block_bytes, spent_bytes))
     }
 
+    /// Index blocks; without spent outputs from the node they come from the outpoint table, or from `undo` for a
+    /// stale block.
     fn index(
         &self,
         headers: &[bitcoin::block::Header],
         mut stats: Option<&mut Stats>,
+        undo: Option<&HashMap<index::OutPointKey, index::Prefix>>,
     ) -> Result<Vec<index::Batch>, Error> {
         use rayon::prelude::*;
 
+        // outputs made by the blocks of this call, not in the outpoint table yet
+        let mut created = HashMap::new();
         let mut batches = Vec::with_capacity(headers.len());
         for chunk in headers.chunks(10) {
-            let items: Vec<_> = chunk
+            let fetched: Vec<_> = chunk
                 .par_iter()
                 .map(|header| self.fetch_data(header.block_hash()))
                 .collect::<Result<Vec<_>, Error>>()?;
+
+            // spent outputs are worked out block after block, a block may spend outputs of the one before
+            let mut items = Vec::with_capacity(fetched.len());
+            for (header, (block_bytes, spent_bytes)) in chunk.iter().zip(fetched) {
+                let blockhash = header.block_hash();
+                let spent = match spent_bytes {
+                    Some(bytes) => index::Spent::Rest(bytes),
+                    None => compute_spent(blockhash, &block_bytes, &mut created, |key| match undo {
+                        Some(undo) => Ok(undo.get(key).copied()),
+                        None => Ok(self.store.get_outpoint(key)?),
+                    })?,
+                };
+                let txs_count = block_bytes.txs_count();
+                assert_eq!(txs_count, spent.txs_count());
+                items.push(PerBlockData {
+                    blockhash,
+                    block_bytes,
+                    spent,
+                    txs_count,
+                });
+            }
 
             let tip = batches
                 .last()
@@ -271,7 +358,7 @@ impl IndexedChain {
             for item in items {
                 if let Some(s) = stats.as_mut() {
                     s.tip = item.blockhash;
-                    s.size_read += item.block_bytes.len() + item.spent_bytes.len();
+                    s.size_read += item.block_bytes.len() + item.spent.size_read();
                     s.indexed_blocks += 1;
                 }
             }
@@ -287,7 +374,7 @@ impl IndexedChain {
         let chunk = self.fetch_new_headers(limit)?;
         // start indexing from a valid tip
         let mut stats = Stats::new(self.headers.tip_hash());
-        let batches = self.index(chunk.get(), Some(&mut stats))?;
+        let batches = self.index(chunk.get(), Some(&mut stats), None)?;
         self.store.write(&batches)?;
         for batch in batches {
             self.headers.add(batch.header);
@@ -295,6 +382,17 @@ impl IndexedChain {
 
         stats.elapsed = t.elapsed();
         if stats.indexed_blocks > 0 {
+            if self.source == Source::BlocksOnly {
+                // undo of blocks below the last UNDO_BLOCKS goes
+                let keep_from = self
+                    .headers
+                    .tip_height()
+                    .and_then(|height| height.checked_sub(UNDO_BLOCKS))
+                    .and_then(|height| self.headers.iter_headers().nth(height));
+                if let Some(header) = keep_from {
+                    self.store.drop_undo_before(header.next_txnum())?;
+                }
+            }
             self.store.flush()?;
             self.store.blocks_indexed(stats.indexed_blocks);
             info!(
@@ -349,15 +447,66 @@ impl IndexedChain {
     pub fn get_tx_bytes(&self, location: &Location) -> Result<Vec<u8>, Error> {
         // Lookup tx position within its block (offset & size)
         let pos = self.store.get_tx_block_pos(location.txnum)?;
+        let blockhash = location.indexed_header.hash();
         // Fetch the bytes from bitcoind
-        Ok(self
-            .client
-            .get_block_part(location.indexed_header.hash(), pos)?)
+        match self.source {
+            Source::Rest => Ok(self.client.get_block_part(blockhash, pos)?),
+            Source::BlocksOnly => self
+                .client
+                .get_block_bytes(blockhash)?
+                .part(pos)
+                .ok_or(Error::BadTxPos(pos, blockhash)),
+        }
     }
 
     pub fn headers(&self) -> &headers::Headers {
         &self.headers
     }
+}
+
+/// Spent outputs of a block from `created` (outputs of earlier blocks of this run, taken out when spent) or
+/// `stored`, and the block's own outputs added to `created`.
+fn compute_spent(
+    blockhash: BlockHash,
+    block_bytes: &index::BlockBytes,
+    created: &mut HashMap<index::OutPointKey, index::Prefix>,
+    stored: impl Fn(&index::OutPointKey) -> Result<Option<index::Prefix>, Error>,
+) -> Result<index::Spent, Error> {
+    let block: bitcoin::Block = bitcoin::consensus::deserialize(block_bytes.as_bytes())
+        .map_err(|err| Error::BlockNotReadable(blockhash, err))?;
+    let mut prefixes = Vec::with_capacity(block.txdata.len());
+    let mut rows = index::OutPointRows {
+        created: vec![],
+        spent: vec![],
+    };
+    for tx in &block.txdata {
+        let mut tx_prefixes = vec![];
+        if !tx.is_coinbase() {
+            for txin in &tx.input {
+                let outpoint = txin.previous_output;
+                let key = index::OutPointKey::new(&outpoint.txid, outpoint.vout);
+                let prefix = match created.remove(&key) {
+                    Some(prefix) => prefix,
+                    None => stored(&key)?.ok_or(Error::MissingOutput(outpoint, blockhash))?,
+                };
+                tx_prefixes.push(prefix);
+                rows.spent.push((key, prefix));
+            }
+        }
+        let txid = tx.compute_txid();
+        for (vout, txout) in tx.output.iter().enumerate() {
+            if txout.script_pubkey.is_op_return() {
+                continue; // never spent, not indexed either
+            }
+            let vout = u32::try_from(vout).expect("too many outputs");
+            let key = index::OutPointKey::new(&txid, vout);
+            let prefix = index::ScriptHash::new(&txout.script_pubkey).into();
+            created.insert(key, prefix);
+            rows.created.push((key, prefix));
+        }
+        prefixes.push(tx_prefixes);
+    }
+    Ok(index::Spent::Computed { prefixes, rows })
 }
 
 fn default_rpc_port(nework: Network) -> u16 {
@@ -399,6 +548,7 @@ mod tests {
         let config = Config {
             db_path: dir.path().to_path_buf(),
             url: format!("http://{}", node.params.rpc_socket),
+            source: Source::Rest,
         };
         let mut chain = IndexedChain::from_config(config).unwrap();
         let stats = chain.sync(1000).unwrap();

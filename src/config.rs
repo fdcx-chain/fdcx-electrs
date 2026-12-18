@@ -131,11 +131,45 @@ impl From<BitcoinNetwork> for Network {
     }
 }
 
+/// The chain the node serves, by ticker: FDCX (fdcxd) or LTC (Litecoin Core, for the DEX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Coin {
+    #[default]
+    Fdcx,
+    Ltc,
+}
+
+impl FromStr for Coin {
+    type Err = String;
+
+    fn from_str(string: &str) -> std::result::Result<Self, Self::Err> {
+        match string {
+            "fdcx" => Ok(Coin::Fdcx),
+            "ltc" => Ok(Coin::Ltc),
+            _ => Err(format!("unknown coin '{}', use 'fdcx' or 'ltc'", string)),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Coin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Coin::from_str(&name).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ::configure_me::parse_arg::ParseArgFromStr for Coin {
+    fn describe_type<W: fmt::Write>(mut writer: W) -> fmt::Result {
+        write!(writer, "either 'fdcx' or 'ltc'")
+    }
+}
+
 /// Parsed and post-processed configuration
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct Config {
     // See below for the documentation of each field:
+    pub coin: Coin,
     pub network: Network,
     pub db_dir: PathBuf,
     pub db_log_dir: Option<PathBuf>,
@@ -206,22 +240,27 @@ impl Config {
             internal::prelude::Config::including_optional_config_files(default_config_files())
                 .unwrap_or_exit();
 
-        // fdcxd RPC ports (chainparamsbase.cpp)
-        let default_daemon_rpc_port = match config.network {
-            Network::Bitcoin => 3328,
-            Network::Testnet => 13328,
-            Network::Testnet4 => 48332,
-            Network::Regtest => 13445,
-            Network::Signet => 38332,
+        // fdcxd and litecoind RPC ports (chainparamsbase.cpp of each); Litecoin's testnet is "testnet4" there
+        let default_daemon_rpc_port = match (config.coin, config.network) {
+            (Coin::Fdcx, Network::Bitcoin) => 3328,
+            (Coin::Fdcx, Network::Testnet) => 13328,
+            (Coin::Fdcx, Network::Testnet4) => 48332,
+            (Coin::Fdcx, Network::Regtest) => 13445,
+            (Coin::Fdcx, Network::Signet) => 38332,
+            (Coin::Ltc, Network::Bitcoin) => 9332,
+            (Coin::Ltc, Network::Testnet | Network::Testnet4) => 19332,
+            (Coin::Ltc, Network::Regtest) => 19443,
+            (Coin::Ltc, Network::Signet) => 39332,
         };
         // FDCX Electrum ports: next to P2P/RPC/stratum (3327/3328/3330), clear of 3331 (second stratum tier)
-        // and 3333 (the most-scanned stratum port)
-        let default_electrum_port = match config.network {
-            Network::Bitcoin => 3332,
-            Network::Testnet => 13332,
-            Network::Testnet4 => 40001,
-            Network::Regtest => 13446,
-            Network::Signet => 60601,
+        // and 3333 (the most-scanned stratum port); LTC: its RPC port + 4, like FDCX mainnet and testnet
+        let default_electrum_port = match (config.coin, config.network) {
+            (Coin::Fdcx, Network::Bitcoin) => 3332,
+            (Coin::Fdcx, Network::Testnet) => 13332,
+            (Coin::Fdcx, Network::Testnet4) => 40001,
+            (Coin::Fdcx, Network::Regtest) => 13446,
+            (Coin::Fdcx, Network::Signet) => 60601,
+            (Coin::Ltc, _) => default_daemon_rpc_port + 4,
         };
         let default_monitoring_port = match config.network {
             Network::Bitcoin => 4224,
@@ -251,12 +290,13 @@ impl Config {
             ResolvAddr::resolve_or_exit,
         );
 
-        match config.network {
-            Network::Bitcoin => (),
-            Network::Testnet => config.daemon_dir.push("testnet3"),
-            Network::Testnet4 => config.daemon_dir.push("testnet4"),
-            Network::Regtest => config.daemon_dir.push("regtest"),
-            Network::Signet => config.daemon_dir.push("signet"),
+        match (config.coin, config.network) {
+            (_, Network::Bitcoin) => (),
+            (Coin::Fdcx, Network::Testnet) => config.daemon_dir.push("testnet3"),
+            (Coin::Ltc, Network::Testnet) => config.daemon_dir.push("testnet4"),
+            (_, Network::Testnet4) => config.daemon_dir.push("testnet4"),
+            (_, Network::Regtest) => config.daemon_dir.push("regtest"),
+            (_, Network::Signet) => config.daemon_dir.push("signet"),
         }
 
         let mut deprecated_options_used = false;
@@ -317,6 +357,7 @@ impl Config {
         }
 
         let config = Config {
+            coin: config.coin,
             network: config.network,
             db_dir: config.db_dir,
             db_log_dir: config.db_log_dir,

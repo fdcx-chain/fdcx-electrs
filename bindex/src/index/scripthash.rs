@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use bitcoin::hashes::Hash;
 use bitcoin_slices::{bsl, Parse, Visit};
 
-use crate::index::{BlockBytes, Error, HashPrefixRow, IndexedBlock, SpentBytes, TxNum};
+use crate::index::{BlockBytes, Error, HashPrefixRow, IndexedBlock, Prefix, Spent, SpentBytes, TxNum};
 
 bitcoin::hashes::hash_newtype! {
     /// https://electrumx-spesmilo.readthedocs.io/en/latest/protocol-basics.html#script-hashes
@@ -54,9 +54,9 @@ impl bitcoin_slices::Visitor for IndexVisitor<'_> {
     }
 }
 
-struct Spent;
+struct SpentRead;
 
-impl AsRef<[u8]> for Spent {
+impl AsRef<[u8]> for SpentRead {
     fn as_ref(&self) -> &[u8] {
         &[]
     }
@@ -65,7 +65,7 @@ impl AsRef<[u8]> for Spent {
 fn visit_spent<'a>(
     slice: &'a [u8],
     visit: &mut IndexVisitor,
-) -> bitcoin_slices::SResult<'a, Spent> {
+) -> bitcoin_slices::SResult<'a, SpentRead> {
     let mut consumed = 0;
     let txs_count = bsl::scan_len(slice, &mut consumed)?;
 
@@ -81,7 +81,7 @@ fn visit_spent<'a>(
         visit.finish_tx();
     }
 
-    Ok(bitcoin_slices::ParseResult::new(&slice[consumed..], Spent))
+    Ok(bitcoin_slices::ParseResult::new(&slice[consumed..], SpentRead))
 }
 
 fn add_block_rows(
@@ -110,14 +110,26 @@ fn add_spent_rows(
     Ok(visitor.txnum)
 }
 
+/// Rows of spent outputs given as script hash prefixes, one list per transaction.
+fn add_prefix_rows(prefixes: &[Vec<Prefix>], mut txnum: TxNum, rows: &mut Vec<HashPrefixRow>) -> TxNum {
+    for tx_prefixes in prefixes {
+        rows.extend(tx_prefixes.iter().map(|prefix| HashPrefixRow::new(*prefix, txnum)));
+        txnum.increment_by(1);
+    }
+    txnum
+}
+
 pub fn index(
     block: &BlockBytes,
-    spent: &SpentBytes,
+    spent: &Spent,
     txnum: TxNum,
 ) -> Result<IndexedBlock<HashPrefixRow>, Error> {
     let mut result = IndexedBlock::new(txnum);
     let txnum1 = add_block_rows(block, txnum, &mut result.rows)?;
-    let txnum2 = add_spent_rows(spent, txnum, &mut result.rows)?;
+    let txnum2 = match spent {
+        Spent::Rest(bytes) => add_spent_rows(bytes, txnum, &mut result.rows)?,
+        Spent::Computed { prefixes, .. } => add_prefix_rows(prefixes, txnum, &mut result.rows),
+    };
     assert_eq!(txnum1, txnum2);
     result.next_txnum = txnum1;
     Ok(result)
@@ -188,7 +200,7 @@ mod tests {
             TxNumRange::new(txnum, TxNum(14)),
             block.block_hash(),
             &block_bytes,
-            &spent_bytes,
+            &Spent::Rest(SpentBytes(spent_bytes.0.clone())),
         )?;
 
         assert_eq!(batch.header.next_txnum(), TxNum(14));

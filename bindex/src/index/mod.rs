@@ -3,7 +3,10 @@ mod scripthash;
 mod txid;
 mod txpos;
 
-use bitcoin::{hashes::sha256d, BlockHash};
+use bitcoin::{
+    hashes::{sha256d, Hash as _},
+    BlockHash,
+};
 use bitcoin_slices::bsl;
 
 pub use header::IndexedHeader;
@@ -28,7 +31,7 @@ pub struct Prefix([u8; Prefix::LEN]);
 /// Fixed-size prefix of a hash (e.g. ScriptHash, Txid).
 /// The resulting index uses less storage, but requires lookup post-filtering (to avoid false negatives).
 impl Prefix {
-    const LEN: usize = 8;
+    pub const LEN: usize = 8;
 
     fn new(hash: &[u8]) -> Self {
         Self(hash[..Prefix::LEN].try_into().unwrap())
@@ -37,6 +40,43 @@ impl Prefix {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// A prefix stored in the outpoint table, or None for a value of another length.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.try_into().ok()?))
+    }
+}
+
+/// Key of the outpoint table: txid (32 bytes) and output number (big-endian).
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, PartialOrd, Ord)]
+pub struct OutPointKey([u8; OutPointKey::LEN]);
+
+impl OutPointKey {
+    pub const LEN: usize = 32 + 4;
+
+    pub fn new(txid: &bitcoin::Txid, vout: u32) -> Self {
+        let mut key = [0u8; Self::LEN];
+        key[..32].copy_from_slice(txid.as_byte_array());
+        key[32..].copy_from_slice(&vout.to_be_bytes());
+        Self(key)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.try_into().ok()?))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Outpoint table changes of one block (only for nodes without `/rest/spenttxouts/`).
+#[derive(Debug, Clone)]
+pub struct OutPointRows {
+    /// Outputs the block makes (OP_RETURN outputs left out)
+    pub created: Vec<(OutPointKey, Prefix)>,
+    /// Outputs the block spends, in input order; kept as the block's undo for a reorg
+    pub spent: Vec<(OutPointKey, Prefix)>,
 }
 
 impl From<ScriptHash> for Prefix {
@@ -150,6 +190,48 @@ impl BlockBytes {
     pub fn txs_count(&self) -> u32 {
         parse_txs_count(&self.0[bitcoin::block::Header::SIZE..])
     }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The bytes of one transaction at its position in the block, or None when the position is outside.
+    pub fn part(&self, pos: TxBlockPos) -> Option<Vec<u8>> {
+        let start = usize::try_from(pos.offset).ok()?;
+        let end = start.checked_add(usize::try_from(pos.size).ok()?)?;
+        self.0.get(start..end).map(<[u8]>::to_vec)
+    }
+}
+
+/// Spent outputs of a block, one list per transaction (empty for the coinbase).
+pub enum Spent {
+    /// From the node's `/rest/spenttxouts/` (FDCX Core).
+    Rest(SpentBytes),
+    /// Worked out by the index from its own outpoint table, for nodes without that REST call (Litecoin Core):
+    /// the script hash prefixes of the spent outputs per transaction, and the block's outpoint table changes.
+    Computed {
+        prefixes: Vec<Vec<Prefix>>,
+        rows: OutPointRows,
+    },
+}
+
+impl Spent {
+    /// Bytes read from the node.
+    pub fn size_read(&self) -> usize {
+        match self {
+            Spent::Rest(bytes) => bytes.len(),
+            Spent::Computed { .. } => 0, // nothing read from the node
+        }
+    }
+
+    pub fn txs_count(&self) -> u32 {
+        match self {
+            Spent::Rest(bytes) => bytes.txs_count(),
+            Spent::Computed { prefixes, .. } => {
+                u32::try_from(prefixes.len()).expect("txs count too large")
+            }
+        }
+    }
 }
 
 pub struct SpentBytes(Vec<u8>);
@@ -194,6 +276,8 @@ pub struct Batch {
     pub scripthash_rows: Vec<HashPrefixRow>,
     pub txid_rows: Vec<HashPrefixRow>,
     pub txpos_rows: Vec<txpos::TxBlockPosRow>,
+    /// Outpoint table changes of the block (only with `Spent::Computed`)
+    pub outpoint_rows: Option<OutPointRows>,
     pub header: IndexedHeader,
 }
 
@@ -202,7 +286,7 @@ impl Batch {
         txnum_range: TxNumRange,
         blockhash: BlockHash,
         block: &BlockBytes,
-        spent: &SpentBytes,
+        spent: &Spent,
     ) -> Result<Self, Error> {
         let first_txnum = txnum_range.first;
         let scripthash = scripthash::index(block, spent, first_txnum)?;
@@ -214,10 +298,15 @@ impl Batch {
         assert_eq!(txnum_range.next, txpos.next_txnum);
         assert_eq!(txnum_range.next, txid.next_txnum);
 
+        let outpoint_rows = match spent {
+            Spent::Rest(_) => None,
+            Spent::Computed { rows, .. } => Some(rows.clone()),
+        };
         Ok(Batch {
             scripthash_rows: scripthash.rows,
             txpos_rows: txpos.rows,
             txid_rows: txid.rows,
+            outpoint_rows,
             header: IndexedHeader::new(txnum_range.next, blockhash, block),
         })
     }

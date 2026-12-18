@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::index::{self, TxBlockPosRow};
@@ -49,6 +50,12 @@ const HEADERS_CF: &str = "headers";
 const SCRIPT_HASH_CF: &str = "script_hash";
 const TXPOS_CF: &str = "txpos";
 const TXID_CF: &str = "txid";
+// Filled only for nodes without /rest/spenttxouts/ (Litecoin Core):
+// txid || vout -> script hash prefix of each unspent output
+const OUTPOINT_CF: &str = "outpoint";
+// next_txnum of a block -> the outputs it spent (txid || vout || prefix each), for the last UNDO_BLOCKS blocks
+const UNDO_CF: &str = "undo";
+const UNDO_ROW_LEN: usize = index::OutPointKey::LEN + index::Prefix::LEN;
 
 // Will be used later:
 const SPENDING_CF: &str = "spending";
@@ -62,6 +69,8 @@ const COLUMN_FAMILIES: &[&str] = &[
     TXPOS_CF,
     TXID_CF,
     SCRIPT_HASH_CF,
+    OUTPOINT_CF,
+    UNDO_CF,
     SPENDING_CF,
     FUNDING_CF,
 ];
@@ -151,9 +160,15 @@ impl DB {
             .unwrap_or_else(|| panic!("missing CF: {name}"))
     }
 
-    fn apply_batch<F>(&self, f: F, batches: &[index::Batch]) -> Result<(), rocksdb::Error>
+    fn apply_batch<F, G>(
+        &self,
+        f: F,
+        outpoints: G,
+        batches: &[index::Batch],
+    ) -> Result<(), rocksdb::Error>
     where
         F: Fn(&mut rocksdb::WriteBatch, &rocksdb::ColumnFamily, &[u8], &[u8]),
+        G: FnOnce(&mut rocksdb::WriteBatch),
     {
         if batches.is_empty() {
             return Ok(());
@@ -182,6 +197,9 @@ impl DB {
             f(&mut write_batch, cf, row, b"");
         }
 
+        // outpoint table and undo (only for nodes without /rest/spenttxouts/)
+        outpoints(&mut write_batch);
+
         // key = last_txnum, value = chunk of offsets
         let cf = self.cf(TXPOS_CF);
         // Rows are sorted by `txnum`.
@@ -204,12 +222,82 @@ impl DB {
     }
 
     pub fn write(&self, batches: &[index::Batch]) -> Result<(), rocksdb::Error> {
-        self.apply_batch(|wb, cf, k, v| wb.put_cf(cf, k, v), batches)
+        // Block after block: its outputs go into the outpoint table, the outputs it spends go out (also those made
+        // earlier in these blocks) and stay as the block's undo, key = next_txnum.
+        let outpoints = |wb: &mut rocksdb::WriteBatch| {
+            let (outpoint_cf, undo_cf) = (self.cf(OUTPOINT_CF), self.cf(UNDO_CF));
+            for batch in batches {
+                let Some(rows) = &batch.outpoint_rows else {
+                    continue;
+                };
+                for (key, prefix) in &rows.created {
+                    wb.put_cf(outpoint_cf, key.as_bytes(), prefix.as_bytes());
+                }
+                let mut undo = Vec::with_capacity(rows.spent.len() * UNDO_ROW_LEN);
+                for (key, prefix) in &rows.spent {
+                    wb.delete_cf(outpoint_cf, key.as_bytes());
+                    undo.extend_from_slice(key.as_bytes());
+                    undo.extend_from_slice(prefix.as_bytes());
+                }
+                wb.put_cf(undo_cf, batch.header.next_txnum().serialize(), undo);
+            }
+        };
+        self.apply_batch(|wb, cf, k, v| wb.put_cf(cf, k, v), outpoints, batches)
     }
 
     pub fn delete(&self, batches: &[index::Batch]) -> Result<(), rocksdb::Error> {
+        // Newest block first: the outputs it spent come back from its undo, then its own outputs go (also those it
+        // spent itself).
+        let outpoints = |wb: &mut rocksdb::WriteBatch| {
+            let (outpoint_cf, undo_cf) = (self.cf(OUTPOINT_CF), self.cf(UNDO_CF));
+            for batch in batches.iter().rev() {
+                let Some(rows) = &batch.outpoint_rows else {
+                    continue;
+                };
+                for (key, prefix) in &rows.spent {
+                    wb.put_cf(outpoint_cf, key.as_bytes(), prefix.as_bytes());
+                }
+                for (key, _) in &rows.created {
+                    wb.delete_cf(outpoint_cf, key.as_bytes());
+                }
+                wb.delete_cf(undo_cf, batch.header.next_txnum().serialize());
+            }
+        };
         // All keys contains txnum, so they are safe to delete in case of a reorg.
-        self.apply_batch(|wb, cf, k, _v| wb.delete_cf(cf, k), batches)
+        self.apply_batch(|wb, cf, k, _v| wb.delete_cf(cf, k), outpoints, batches)
+    }
+
+    /// Outputs a block spent, from its undo (None when it is not kept).
+    pub fn get_undo(
+        &self,
+        next_txnum: index::TxNum,
+    ) -> Result<Option<HashMap<index::OutPointKey, index::Prefix>>, rocksdb::Error> {
+        let Some(value) = self
+            .db
+            .get_cf(self.cf(UNDO_CF), next_txnum.serialize())?
+        else {
+            return Ok(None);
+        };
+        let mut spent = HashMap::with_capacity(value.len() / UNDO_ROW_LEN);
+        for row in value.chunks_exact(UNDO_ROW_LEN) {
+            let (key, prefix) = row.split_at(index::OutPointKey::LEN);
+            if let (Some(key), Some(prefix)) = (
+                index::OutPointKey::from_bytes(key),
+                index::Prefix::from_bytes(prefix),
+            ) {
+                spent.insert(key, prefix);
+            }
+        }
+        Ok(Some(spent))
+    }
+
+    /// Drop the undo of the blocks before the one ending at `next_txnum`.
+    pub fn drop_undo_before(&self, next_txnum: index::TxNum) -> Result<(), rocksdb::Error> {
+        self.db.delete_range_cf(
+            self.cf(UNDO_CF),
+            index::TxNum::default().serialize(),
+            next_txnum.serialize(),
+        )
     }
 
     pub fn flush(&self) -> Result<(), rocksdb::Error> {
@@ -275,6 +363,17 @@ impl DB {
             txnums.push(row.txnum());
         }
         Ok(txnums)
+    }
+
+    /// Script hash prefix of an output from the outpoint table, None when the table does not have it.
+    pub fn get_outpoint(
+        &self,
+        key: &index::OutPointKey,
+    ) -> Result<Option<index::Prefix>, rocksdb::Error> {
+        Ok(self
+            .db
+            .get_cf(self.cf(OUTPOINT_CF), key.as_bytes())?
+            .and_then(|value| index::Prefix::from_bytes(&value)))
     }
 
     /// Lookup transaction position (offset & size) within its block.

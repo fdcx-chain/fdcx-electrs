@@ -15,6 +15,9 @@ db_dir = "/some/fast/storage"
 # main, testnet or regtest
 network = "main"
 
+# ticker of the chain: fdcx (default) or ltc (Litecoin Core, see config.md)
+coin = "fdcx"
+
 # Address electrs listens on: 3332 mainnet, 13332 testnet, 13446 regtest. Keep 127.0.0.1,
 # electrs is not made for public use.
 electrum_rpc_addr = "127.0.0.1:3332"

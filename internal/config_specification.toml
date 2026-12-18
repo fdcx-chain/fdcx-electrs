@@ -68,6 +68,12 @@ doc = "Select FDCX network ('main', 'testnet' or 'regtest')"
 default = "Default::default()"
 
 [[param]]
+name = "coin"
+type = "crate::config::Coin"
+doc = "Chain to index, by ticker: 'fdcx' (fdcxd) or 'ltc' (Litecoin Core with rest=1 and rpcserialversion=1; default ports 9332/9336 for mainnet, 19332/19336 for testnet, index folder 'ltc-main' or 'ltc-testnet')"
+default = "Default::default()"
+
+[[param]]
 name = "electrum_rpc_addr"
 type = "crate::config::ResolvAddr"
 doc = "Electrum server JSONRPC 'addr:port' to listen on (default: '127.0.0.1:3332' for mainnet, '127.0.0.1:13332' for testnet and '127.0.0.1:13446' for regtest)"

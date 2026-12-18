@@ -19,6 +19,29 @@ Example (same user, default folders):
 $ fdcxd -server=1 -rest=1 -prune=0
 ```
 
+### Litecoin Core
+
+`coin` takes the ticker of the chain, `fdcx` (default) or `ltc`. With `coin = "ltc"` electrs
+indexes the Litecoin chain from Litecoin Core (for the FDCX swaps). It needs in `litecoin.conf`:
+
+```
+server=1
+rest=1
+rpcserialversion=1
+```
+
+`rpcserialversion=1` makes Litecoin Core give blocks and transactions without MWEB data, in the
+form electrs reads; without it the first start stops with an error that says so. Pruning must be
+disabled, `txindex` is not needed. Litecoin Core has no REST call for the spent outputs of a block,
+so electrs keeps its own table of unspent outputs (and of the outputs spent in the last 1000
+blocks, for a reorg) and reads whole blocks.
+
+Defaults with `coin = "ltc"`: RPC 9332 mainnet and 19332 testnet, Electrum server 9336 and
+19336, cookie file in `testnet4` of `daemon_dir` on testnet (Litecoin's folder name). The index
+goes into its own folder in `db_dir` (`ltc-main` for mainnet, `ltc-testnet` for testnet).
+`daemon_dir` defaults to `~/.fdcx` for both coins; set `daemon_dir`, `cookie_file` or `auth` for
+Litecoin Core.
+
 ### electrs
 
 **Note:** `electrs --help` always has the current list of options.

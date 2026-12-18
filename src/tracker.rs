@@ -1,10 +1,10 @@
-use crate::bitcoin::{BlockHash, Txid};
+use crate::bitcoin::{BlockHash, Network, Txid};
 use crate::bitcoin_slices::{bsl, EmptyVisitor, Visit};
 use anyhow::{Context, Result};
-use bindex::IndexedChain;
+use bindex::{IndexedChain, Source};
 
 use crate::{
-    config::Config,
+    config::{Coin, Config},
     daemon::Daemon,
     mempool::{FeeHistogram, Mempool},
     metrics::Metrics,
@@ -22,7 +22,13 @@ pub struct Tracker {
 impl Tracker {
     pub fn new(config: &Config, metrics: Metrics) -> Result<Self> {
         let url = format!("http://{}", config.daemon_rpc_addr);
-        let index = IndexedChain::open(&config.db_dir, config.network, Some(url))
+        // FDCX keeps its index folder named by network alone, LTC gets its own
+        let (folder, source) = match (config.coin, config.network) {
+            (Coin::Fdcx, network) => (network.to_string(), Source::Rest),
+            (Coin::Ltc, Network::Bitcoin) => ("ltc-main".to_owned(), Source::BlocksOnly),
+            (Coin::Ltc, network) => (format!("ltc-{}", network), Source::BlocksOnly),
+        };
+        let index = IndexedChain::open_at(config.db_dir.join(folder), url, source)
             .context("failed to open index")?;
         Ok(Self {
             index,
