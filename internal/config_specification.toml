@@ -79,6 +79,11 @@ type = "crate::config::ResolvAddr"
 doc = "Electrum server JSONRPC 'addr:port' to listen on (default: '127.0.0.1:3332' for mainnet, '127.0.0.1:13332' for testnet and '127.0.0.1:13446' for regtest)"
 
 [[param]]
+name = "electrum_ws_addr"
+type = "crate::config::ResolvAddr"
+doc = "Electrum over WebSocket 'addr:port' to listen on, for web wallets behind a proxy that does the TLS (Caddy, IIS); off when not given"
+
+[[param]]
 name = "daemon_rpc_addr"
 type = "crate::config::ResolvAddr"
 doc = "fdcxd JSONRPC 'addr:port' to connect (default: 127.0.0.1:3328 for mainnet, 127.0.0.1:13328 for testnet and 127.0.0.1:13445 for regtest)"

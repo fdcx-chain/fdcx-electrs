@@ -13,6 +13,9 @@ can not use FDCX.
 With `coin = "ltc"` it indexes the Litecoin chain from Litecoin Core instead, for the swaps
 between FDCX and Litecoin.
 
+With `electrum_ws_addr` it also speaks Electrum over WebSocket for web wallets, behind a proxy that
+does the TLS (Caddy, IIS).
+
 > Status: mainnet since 2026-12-06. Under active development.
 
 ## What it needs
@@ -74,6 +77,8 @@ The program is `target/x86_64-pc-windows-gnu/release/electrs.exe`.
 
 With `--coin ltc`: Litecoin Core RPC 127.0.0.1:9332 and Electrum server 127.0.0.1:9336 on
 `main`, 127.0.0.1:19332 and 127.0.0.1:19336 on `testnet`.
+
+The WebSocket port has no default, `--electrum-ws-addr 127.0.0.1:<port>` turns it on.
 
 The first start indexes the whole chain; the server answers once the index has caught up with the
 node. All options: `electrs --help` and [doc/config.md](doc/config.md).

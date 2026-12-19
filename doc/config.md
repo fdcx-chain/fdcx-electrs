@@ -92,6 +92,17 @@ only programs on the same machine reach it, such as the explorer. Keep it that w
 for public use. Programs on other machines reach it through a tunnel or through a service in front
 of it that adds its own limits.
 
+### WebSocket
+
+`electrum_ws_addr = "127.0.0.1:<port>"` opens a second port for web wallets: each WebSocket message
+is one Electrum request, each answer and notification one text message back. It speaks plain
+WebSocket (`ws://`), so a proxy in front of it does the TLS and passes the upgrade on (Caddy
+`reverse_proxy`, IIS with Application Request Routing). Limits of that port: 100 clients at a
+time (more get `503`), the opening request within 10 seconds and at most 8 KB, a message at most
+1 MB (close code `1009`), a client that sends nothing for 10 minutes is closed. Requests and
+answers have the same limits as on the Electrum port. The proxy decides how many connections one
+address gets.
+
 ### Sample systemd unit
 
 ```ini

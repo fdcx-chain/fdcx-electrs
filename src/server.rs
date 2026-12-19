@@ -21,6 +21,7 @@ use crate::{
     note,
     signals::ExitError,
     thread::spawn,
+    websocket::{self, Control},
 };
 
 /// One request line at most this long (a large transaction broadcast fits), a longer one ends the connection
@@ -48,8 +49,11 @@ const MAX_PENDING_ALL: usize = 256 << 20;
 
 static PENDING_ALL: AtomicUsize = AtomicUsize::new(0);
 
+/// Ids of the connections of both listeners
+static NEXT_PEER: AtomicUsize = AtomicUsize::new(0);
+
 /// Write all of `buf` before `deadline`; partial writes count against the same deadline.
-fn write_before(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> std::io::Result<()> {
+pub(crate) fn write_before(mut stream: &TcpStream, mut buf: &[u8], deadline: Instant) -> std::io::Result<()> {
     while !buf.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -74,39 +78,102 @@ fn answers_size(values: &[String]) -> usize {
     values.iter().map(|value| value.len() + 1).sum()
 }
 
-/// Writes one round of answers to the client before SEND_TIMEOUT
-fn write_answers(id: usize, stream: &mut TcpStream, values: Vec<String>) -> Result<()> {
+/// Writes one round of answers to the client before SEND_TIMEOUT: lines, or one text message each over WebSocket
+fn write_answers(id: usize, stream: &TcpStream, values: Vec<String>, ws: bool) -> Result<()> {
     let deadline = Instant::now() + SEND_TIMEOUT;
     for mut value in values {
         debug!("{}: send {}", id, value);
-        value += "\n";
-        write_before(stream, value.as_bytes(), deadline)
-            .with_context(|| format!("failed to send response: {:?}", note::cut(&value)))?;
+        let sent = if ws {
+            let mut frame = websocket::frame_head(websocket::OP_TEXT, value.len());
+            frame.extend_from_slice(value.as_bytes());
+            write_before(stream, &frame, deadline)
+        } else {
+            value += "\n";
+            write_before(stream, value.as_bytes(), deadline)
+        };
+        sent.with_context(|| format!("failed to send response: {:?}", note::cut(&value)))?;
     }
     Ok(())
 }
 
-/// Writer thread of one connection. After a failed write the connection is shut down (its reading thread ends and
-/// the server loop forgets it); answers still coming are only counted off. Ends when the server loop forgot it.
-fn send_loop(id: usize, mut stream: TcpStream, answers: Receiver<Vec<String>>, pending: Arc<AtomicUsize>) {
+/// After a failed write the connection is shut down: its reading thread ends and the server loop forgets it
+fn drop_client(id: usize, stream: &TcpStream, e: anyhow::Error) {
+    if note::due("send") {
+        error!("{}: disconnecting due to {:#}", id, e);
+    }
+    if let Err(e) = stream.shutdown(Shutdown::Both) {
+        if note::due("shutdown") {
+            warn!("{}: failed to shutdown TCP connection {}", id, e)
+        }
+    }
+}
+
+/// Writes a pong or close of the WebSocket reading thread; after a close nothing more is written. Gives back
+/// whether the connection takes no more writes.
+fn send_control(id: usize, stream: &TcpStream, sent: Control, failed: bool) -> bool {
+    if failed {
+        return true;
+    }
+    let close = matches!(sent, Control::Close(..));
+    let frame = websocket::control_frame(sent);
+    if let Err(e) = write_before(stream, &frame, Instant::now() + SEND_TIMEOUT) {
+        drop_client(id, stream, anyhow::Error::new(e).context("failed to send WebSocket control frame"));
+        return true;
+    }
+    if close {
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    close
+}
+
+enum Outgoing {
+    Answers(Result<Vec<String>, crossbeam_channel::RecvError>),
+    Control(Result<Control, crossbeam_channel::RecvError>),
+}
+
+/// Writer thread of one connection. After a failed write answers still coming are only counted off. Ends when the
+/// server loop forgot the connection; a WebSocket close its reading thread left is sent then.
+fn send_loop(
+    id: usize,
+    stream: TcpStream,
+    answers: Receiver<Vec<String>>,
+    pending: Arc<AtomicUsize>,
+    control: Option<Receiver<Control>>,
+) {
+    let ws = control.is_some();
+    let never = crossbeam_channel::never();
+    let mut control_open = ws;
     let mut failed = false;
-    for values in answers.iter() {
-        let size = answers_size(&values);
-        if !failed {
-            if let Err(e) = write_answers(id, &mut stream, values) {
-                if note::due("send") {
-                    error!("{}: disconnecting due to {:#}", id, e);
-                }
-                if let Err(e) = stream.shutdown(Shutdown::Both) {
-                    if note::due("shutdown") {
-                        warn!("{}: failed to shutdown TCP connection {}", id, e)
+    loop {
+        let control_rx = match &control {
+            Some(control) if control_open => control,
+            _ => &never,
+        };
+        let next = select! {
+            recv(answers) -> values => Outgoing::Answers(values),
+            recv(control_rx) -> sent => Outgoing::Control(sent),
+        };
+        match next {
+            Outgoing::Answers(Ok(values)) => {
+                let size = answers_size(&values);
+                if !failed {
+                    if let Err(e) = write_answers(id, &stream, values, ws) {
+                        drop_client(id, &stream, e);
+                        failed = true;
                     }
                 }
-                failed = true;
+                pending.fetch_sub(size, Ordering::AcqRel);
+                PENDING_ALL.fetch_sub(size, Ordering::AcqRel);
             }
+            Outgoing::Answers(Err(_)) => break, // the server loop forgot the connection
+            Outgoing::Control(Ok(sent)) => failed = send_control(id, &stream, sent, failed),
+            Outgoing::Control(Err(_)) => control_open = false, // the reading thread ended
         }
-        pending.fetch_sub(size, Ordering::AcqRel);
-        PENDING_ALL.fetch_sub(size, Ordering::AcqRel);
+    }
+    if let Some(control) = &control {
+        while let Ok(sent) = control.try_recv() {
+            failed = send_control(id, &stream, sent, failed);
+        }
     }
 }
 
@@ -120,13 +187,19 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(id: usize, client: Client, stream: TcpStream, tickets: Receiver<()>) -> Result<Self> {
+    fn new(
+        id: usize,
+        client: Client,
+        stream: TcpStream,
+        tickets: Receiver<()>,
+        control: Option<Receiver<Control>>,
+    ) -> Result<Self> {
         let writer = stream.try_clone().context("failed to clone TCP stream")?;
         let (answers, answers_rx) = unbounded();
         let pending = Arc::new(AtomicUsize::new(0));
         let writer_pending = Arc::clone(&pending);
         spawn("send_loop", move || {
-            send_loop(id, writer, answers_rx, writer_pending);
+            send_loop(id, writer, answers_rx, writer_pending, control);
             Ok(())
         });
         Ok(Self {
@@ -189,7 +262,18 @@ fn serve() -> Result<()> {
     if !config.disable_electrum_rpc {
         let listener = TcpListener::bind(config.electrum_rpc_addr)?;
         info!("serving Electrum RPC on {}", listener.local_addr()?);
-        spawn("accept_loop", || accept_loop(listener, server_tx)); // detach accepting thread
+        let tx = server_tx.clone();
+        spawn("accept_loop", move || accept_loop(listener, tx, false)); // detach accepting thread
+        if let Some(addr) = config.electrum_ws_addr {
+            let listener = TcpListener::bind(addr)?;
+            info!(
+                "serving Electrum over WebSocket on {}, at most {} clients",
+                listener.local_addr()?,
+                websocket::MAX_CLIENTS
+            );
+            let tx = server_tx.clone();
+            spawn("ws_accept_loop", move || accept_loop(listener, tx, true));
+        }
     };
 
     let server_batch_size = metrics.histogram_vec(
@@ -302,7 +386,9 @@ struct Event {
 }
 
 enum Message {
-    New(TcpStream, Receiver<()>), // the connection and its tickets (one per line read and not yet answered)
+    // the connection, its tickets (one per line read and not yet answered) and over WebSocket the frames its reading
+    // thread has the writer send
+    New(TcpStream, Receiver<()>, Option<Receiver<Control>>),
     Request(String),
     Done,
 }
@@ -327,9 +413,9 @@ fn handle_peer_events(
     let mut done = false;
     for msg in messages {
         match msg {
-            Message::New(stream, tickets) => {
+            Message::New(stream, tickets, control) => {
                 debug!("{}: connected", peer_id);
-                match Peer::new(peer_id, rpc.new_client(), stream, tickets) {
+                match Peer::new(peer_id, rpc.new_client(), stream, tickets, control) {
                     Ok(peer) => {
                         peers.insert(peer_id, peer);
                     }
@@ -369,8 +455,8 @@ fn handle_peer_events(
     }
 }
 
-fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
-    for (peer_id, conn) in listener.incoming().enumerate() {
+fn accept_loop(listener: TcpListener, server_tx: Sender<Event>, ws: bool) -> Result<()> {
+    for conn in listener.incoming() {
         // a failed accept (a client gone before it was taken, no free file handle) costs only that connection
         let stream = match conn {
             Ok(stream) => stream,
@@ -382,9 +468,26 @@ fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
                 continue;
             }
         };
+        // WebSocket clients take one of websocket::MAX_CLIENTS places until their reading thread ends
+        let slot = match ws.then(websocket::Slot::take) {
+            None => None,
+            Some(Some(slot)) => Some(slot),
+            Some(None) => {
+                if note::due("ws_full") {
+                    warn!(
+                        "{} WebSocket clients connected (the limit), new ones are refused",
+                        websocket::MAX_CLIENTS
+                    );
+                }
+                websocket::refuse_busy(&stream);
+                continue;
+            }
+        };
+        let peer_id = NEXT_PEER.fetch_add(1, Ordering::Relaxed);
         let tx = server_tx.clone();
         spawn("recv_loop", move || {
-            let result = recv_loop(peer_id, &stream, tx);
+            let _slot = slot;
+            let result = recv_loop(peer_id, &stream, tx, ws);
             if let Err(e) = stream.shutdown(Shutdown::Read) {
                 if note::due("shutdown") {
                     warn!("{}: failed to shutdown TCP receiving {}", peer_id, e)
@@ -401,12 +504,25 @@ fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
     Ok(())
 }
 
-fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Result<()> {
+fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>, ws: bool) -> Result<()> {
+    // over WebSocket the opening request is answered first, what the client sent after it is read as frames
+    let early = if ws {
+        Some(websocket::open(stream).with_context(|| format!("{}: WebSocket opening", peer_id))?)
+    } else {
+        None
+    };
     let (tickets_tx, tickets_rx) = bounded(MAX_WAITING_PER_CONN);
-    let msg = Message::New(stream.try_clone()?, tickets_rx);
+    let (control_tx, control_rx) = bounded(2); // see websocket::recv_messages
+    let msg = Message::New(stream.try_clone()?, tickets_rx, ws.then_some(control_rx));
     server_tx.send(Event { peer_id, msg })?;
 
-    let result = recv_lines(peer_id, stream, &server_tx, &tickets_tx);
+    let result = match early {
+        Some(early) => websocket::recv_messages(stream, early, MAX_LINE, &control_tx, |message| {
+            send_request(peer_id, &server_tx, &tickets_tx, message)
+        })
+        .with_context(|| format!("{}: WebSocket client", peer_id)),
+        None => recv_lines(peer_id, stream, &server_tx, &tickets_tx),
+    };
 
     // the server loop forgets the connection also when reading ended with an error
     debug!("{}: disconnected", peer_id);
@@ -445,13 +561,19 @@ fn recv_lines(
             Err(_) if first_line => bail!("{}: first line is not text, maybe SSL sent to the plain port, disconnected", peer_id),
             Err(_) => bail!("{}: request line is not UTF-8, disconnected", peer_id),
         };
-        debug!("{}: recv {}", peer_id, line);
-        // waits while MAX_WAITING_PER_CONN lines of this connection are not answered yet
-        tickets
-            .send(())
-            .map_err(|_| anyhow!("{}: connection already forgotten by the server", peer_id))?;
-        let msg = Message::Request(line);
-        server_tx.send(Event { peer_id, msg })?;
+        send_request(peer_id, server_tx, tickets, line)?;
         first_line = false;
     }
+}
+
+/// Gives one request (a line, or a WebSocket message) to the server loop; waits while MAX_WAITING_PER_CONN requests
+/// of this connection are not answered yet
+fn send_request(peer_id: usize, server_tx: &Sender<Event>, tickets: &Sender<()>, line: String) -> Result<()> {
+    debug!("{}: recv {}", peer_id, line);
+    tickets
+        .send(())
+        .map_err(|_| anyhow!("{}: connection already forgotten by the server", peer_id))?;
+    let msg = Message::Request(line);
+    server_tx.send(Event { peer_id, msg })?;
+    Ok(())
 }

@@ -177,6 +177,7 @@ pub struct Config {
     pub daemon_auth: SensitiveAuth,
     pub daemon_rpc_addr: SocketAddr,
     pub electrum_rpc_addr: SocketAddr,
+    pub electrum_ws_addr: Option<SocketAddr>,
     pub monitoring_addr: SocketAddr,
     pub wait_duration: Duration,
     pub jsonrpc_timeout: Duration,
@@ -278,6 +279,7 @@ impl Config {
             (DEFAULT_SERVER_ADDRESS, default_electrum_port).into(),
             ResolvAddr::resolve_or_exit,
         );
+        let electrum_ws_addr: Option<SocketAddr> = config.electrum_ws_addr.map(ResolvAddr::resolve_or_exit);
         #[cfg(not(feature = "metrics"))]
         {
             if config.monitoring_addr.is_some() {
@@ -365,6 +367,7 @@ impl Config {
             daemon_auth,
             daemon_rpc_addr,
             electrum_rpc_addr,
+            electrum_ws_addr,
             monitoring_addr,
             wait_duration: Duration::from_secs(config.wait_duration_secs),
             jsonrpc_timeout: Duration::from_secs(config.jsonrpc_timeout_secs),
