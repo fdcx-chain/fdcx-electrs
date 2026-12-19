@@ -14,6 +14,15 @@ use crate::{client, db, headers, index, Location};
 /// Undo of spent outputs is kept for this many last blocks (a deeper reorg needs a reindex)
 pub const UNDO_BLOCKS: usize = 1000;
 
+/// Blocks fetched from the node at the same time while indexing
+const FETCH_BLOCKS: usize = 10;
+
+/// Idle connections kept open to the node: at least one per parallel fetch, so every fetch reuses its connection.
+/// With fewer, the extra connections are closed after each request, and each closed connection holds a local port
+/// for minutes (Windows has about 16000 of them for outgoing connections, indexing makes thousands of requests a
+/// second).
+const IDLE_CONNECTIONS: usize = 2 * FETCH_BLOCKS;
+
 /// What the node's REST interface gives besides whole blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -193,6 +202,8 @@ impl IndexedChain {
         let agent = ureq::Agent::new_with_config(
             ureq::config::Config::builder()
                 .max_response_header_size(usize::MAX) // Disabled as a workaround
+                .max_idle_connections(IDLE_CONNECTIONS)
+                .max_idle_connections_per_host(IDLE_CONNECTIONS)
                 .build(),
         );
         let client = client::Client::new(agent, config.url);
@@ -323,7 +334,7 @@ impl IndexedChain {
         // outputs made by the blocks of this call, not in the outpoint table yet
         let mut created = HashMap::new();
         let mut batches = Vec::with_capacity(headers.len());
-        for chunk in headers.chunks(10) {
+        for chunk in headers.chunks(FETCH_BLOCKS) {
             let fetched: Vec<_> = chunk
                 .par_iter()
                 .map(|header| self.fetch_data(header.block_hash()))

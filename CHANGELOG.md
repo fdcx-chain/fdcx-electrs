@@ -8,7 +8,7 @@ Upstream history stays in [RELEASE-NOTES.md](RELEASE-NOTES.md).
 ### Added
 
 - `coin = "ltc"` indexes the Litecoin chain from Litecoin Core (`rest=1`, `rpcserialversion=1`).
-- Builds for Windows, cross built on Linux.
+- Builds for Windows, cross built on Linux; every parallel block fetch keeps its connection to the node, so indexing does not run out of local ports there.
 
 ### Changed
 
