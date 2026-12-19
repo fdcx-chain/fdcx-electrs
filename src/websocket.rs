@@ -56,10 +56,12 @@ pub(crate) struct Slot;
 
 impl Slot {
     pub(crate) fn take() -> Option<Slot> {
-        CLIENTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CLIENTS).then_some(n + 1))
-            .ok()
-            .map(|_| Slot)
+        if CLIENTS.fetch_add(1, Ordering::AcqRel) < MAX_CLIENTS {
+            Some(Slot)
+        } else {
+            CLIENTS.fetch_sub(1, Ordering::AcqRel);
+            None
+        }
     }
 }
 
